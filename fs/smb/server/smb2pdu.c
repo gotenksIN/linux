@@ -389,12 +389,13 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 	struct ksmbd_conn *conn = work->conn;
 	unsigned short credits_requested, aux_max;
 	unsigned short credit_charge, credits_granted = 0;
+	bool is_smb2_req = (req_hdr->ProtocolId == SMB2_PROTO_NUMBER);
 	u64 window_room, i;
 
-	if (work->send_no_response)
+	if (work->send_no_response || hdr->ProtocolId != SMB2_PROTO_NUMBER)
 		return 0;
 
-	hdr->CreditCharge = req_hdr->CreditCharge;
+	hdr->CreditCharge = is_smb2_req ? req_hdr->CreditCharge : 0;
 
 	if (conn->total_credits > conn->vals->max_credits) {
 		hdr->CreditRequest = 0;
@@ -402,8 +403,9 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 		return -EINVAL;
 	}
 
-	credit_charge = max_t(unsigned short,
-			      le16_to_cpu(req_hdr->CreditCharge), 1);
+	credit_charge = is_smb2_req ?
+		max_t(unsigned short, le16_to_cpu(req_hdr->CreditCharge), 1) :
+		1;
 	if (credit_charge > conn->total_credits) {
 		ksmbd_debug(SMB, "Insufficient credits granted, given: %u, granted: %u\n",
 			    credit_charge, conn->total_credits);
@@ -413,8 +415,9 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 	conn->total_credits -= credit_charge;
 	conn->outstanding_credits -= work->credit_charge;
 	work->credit_charge = 0;
-	credits_requested = max_t(unsigned short,
-				  le16_to_cpu(req_hdr->CreditRequest), 1);
+	credits_requested = is_smb2_req ?
+		max_t(unsigned short, le16_to_cpu(req_hdr->CreditRequest), 1) :
+		1;
 
 	/* according to smb2.credits smbtorture, Windows server
 	 * 2016 or later grant up to 8192 credits at once.
@@ -446,7 +449,7 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 		__set_bit(i & (KSMBD_CMD_SEQ_WINDOW - 1), conn->seq_bitmap);
 	conn->seq_high += credits_granted;
 
-	if (!req_hdr->NextCommand) {
+	if (!is_smb2_req || !req_hdr->NextCommand) {
 		/* Update CreditRequest in last request */
 		hdr->CreditRequest = cpu_to_le16(work->credits_granted);
 		work->credits_granted = 0;

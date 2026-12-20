@@ -259,45 +259,45 @@ calc_size_exit:
 	return 0;
 }
 
-static inline int smb2_query_info_req_len(struct smb2_query_info_req *h)
+static inline u32 smb2_query_info_req_len(struct smb2_query_info_req *h)
 {
 	return le32_to_cpu(h->InputBufferLength);
 }
 
-static inline int smb2_query_info_resp_len(struct smb2_query_info_req *h)
+static inline u32 smb2_query_info_resp_len(struct smb2_query_info_req *h)
 {
 	return le32_to_cpu(h->OutputBufferLength);
 }
 
-static inline int smb2_set_info_req_len(struct smb2_set_info_req *h)
+static inline u32 smb2_set_info_req_len(struct smb2_set_info_req *h)
 {
 	return le32_to_cpu(h->BufferLength);
 }
 
-static inline int smb2_read_req_len(struct smb2_read_req *h)
+static inline u32 smb2_read_req_len(struct smb2_read_req *h)
 {
 	return le32_to_cpu(h->Length);
 }
 
-static inline int smb2_write_req_len(struct smb2_write_req *h)
+static inline u32 smb2_write_req_len(struct smb2_write_req *h)
 {
 	return le32_to_cpu(h->Length);
 }
 
-static inline int smb2_query_dir_req_len(struct smb2_query_directory_req *h)
+static inline u32 smb2_query_dir_req_len(struct smb2_query_directory_req *h)
 {
 	return le32_to_cpu(h->OutputBufferLength);
 }
 
-static inline int smb2_ioctl_req_len(struct smb2_ioctl_req *h)
+static inline u64 smb2_ioctl_req_len(struct smb2_ioctl_req *h)
 {
-	return le32_to_cpu(h->InputCount) +
+	return (u64)le32_to_cpu(h->InputCount) +
 		le32_to_cpu(h->OutputCount);
 }
 
-static inline int smb2_ioctl_resp_len(struct smb2_ioctl_req *h)
+static inline u64 smb2_ioctl_resp_len(struct smb2_ioctl_req *h)
 {
-	return le32_to_cpu(h->MaxInputResponse) +
+	return (u64)le32_to_cpu(h->MaxInputResponse) +
 		le32_to_cpu(h->MaxOutputResponse);
 }
 
@@ -305,7 +305,7 @@ static int smb2_validate_credit_charge(struct ksmbd_work *work,
 				       struct smb2_hdr *hdr)
 {
 	struct ksmbd_conn *conn = work->conn;
-	unsigned int req_len = 0, expect_resp_len = 0, calc_credit_num, max_len;
+	u64 req_len = 0, expect_resp_len = 0, calc_credit_num, max_len;
 	unsigned short credit_charge = le16_to_cpu(hdr->CreditCharge);
 	void *__hdr = hdr;
 	int ret = 0;
@@ -339,11 +339,11 @@ static int smb2_validate_credit_charge(struct ksmbd_work *work,
 	}
 
 	credit_charge = max_t(unsigned short, credit_charge, 1);
-	max_len = max_t(unsigned int, req_len, expect_resp_len);
-	calc_credit_num = DIV_ROUND_UP(max_len, SMB2_MAX_BUFFER_SIZE);
+	max_len = max_t(u64, req_len, expect_resp_len);
+	calc_credit_num = DIV_ROUND_UP_ULL(max_len, SMB2_MAX_BUFFER_SIZE);
 
 	if (credit_charge < calc_credit_num) {
-		ksmbd_debug(SMB, "Insufficient credit charge, given: %d, needed: %d\n",
+		ksmbd_debug(SMB, "Insufficient credit charge, given: %u, needed: %llu\n",
 			    credit_charge, calc_credit_num);
 		return 1;
 	} else if (credit_charge > conn->vals->max_credits) {
@@ -450,9 +450,9 @@ int ksmbd_smb2_check_message(struct ksmbd_work *work)
 	__u32 len = get_rfc1002_len(work->request_buf);
 	__u32 req_struct_size, next_cmd = le32_to_cpu(hdr->NextCommand);
 
-	if ((u64)work->next_smb2_rcv_hdr_off + next_cmd > len) {
-		pr_err("next command(%u) offset exceeds smb msg size\n",
-				next_cmd);
+	if ((next_cmd & 7) ||
+	    (u64)work->next_smb2_rcv_hdr_off + next_cmd > len) {
+		pr_err("next command(%u) offset is invalid\n", next_cmd);
 		return 1;
 	}
 
