@@ -697,15 +697,35 @@ out_err:
 int ksmbd_vfs_link(struct ksmbd_work *work, const char *oldname,
 		   const char *newname)
 {
+	struct ksmbd_share_config *share_conf = work->tcon->share_conf;
+	const char *root_path = share_conf->real_path ?: share_conf->path;
+	size_t root_len = share_conf->real_path ? share_conf->real_path_sz :
+			  share_conf->path_sz;
+	const char *rel_oldname = oldname;
 	struct path oldpath, newpath;
 	struct dentry *dentry;
 	int err;
 
+	if (oldname[0] == '/') {
+		if (root_len == 1 && root_path[0] == '/')
+			rel_oldname = oldname + 1;
+		else if (!strncmp(oldname, root_path, root_len) &&
+			 oldname[root_len] == '/')
+			rel_oldname = oldname + root_len + 1;
+		else
+			return -EXDEV;
+	}
+	if (!rel_oldname[0])
+		return -EINVAL;
+
 	if (ksmbd_override_fsids(work))
 		return -ENOMEM;
 
-	scoped_with_init_fs()
-		err = kern_path(oldname, LOOKUP_NO_SYMLINKS, &oldpath);
+	err = vfs_path_lookup(share_conf->vfs_path.dentry,
+			      share_conf->vfs_path.mnt,
+			      rel_oldname,
+			      LOOKUP_BENEATH | LOOKUP_NO_SYMLINKS,
+			      &oldpath);
 	if (err) {
 		pr_err("cannot get linux path for %s, err = %d\n",
 		       oldname, err);
@@ -1465,7 +1485,7 @@ retry:
 		err = vfs_path_lookup(share_conf->vfs_path.dentry,
 				      share_conf->vfs_path.mnt,
 				      filepath,
-				      flags,
+				      flags | LOOKUP_BENEATH | LOOKUP_NO_SYMLINKS,
 				      &parent_path);
 		next[0] = '/';
 		if (err)
