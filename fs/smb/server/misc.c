@@ -139,10 +139,10 @@ int parse_stream_name(char *filename, char **stream_name, int *s_type)
 
 		ksmbd_debug(SMB, "stream name : %s, stream type : %s\n", s_name,
 			    stream_type);
-		if (!strncasecmp("$data", stream_type, 5)) {
+		if (!strcasecmp("$data", stream_type)) {
 			*s_type = DATA_STREAM;
 			has_stream_type = true;
-		} else if (!strncasecmp("$index_allocation", stream_type, 17)) {
+		} else if (!strcasecmp("$index_allocation", stream_type)) {
 			*s_type = DIR_STREAM;
 			has_stream_type = true;
 		} else {

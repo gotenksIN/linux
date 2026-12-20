@@ -1796,31 +1796,34 @@ static __le32 decode_preauth_ctxt(struct ksmbd_conn *conn,
 	return STATUS_SUCCESS;
 }
 
-static void decode_encrypt_ctxt(struct ksmbd_conn *conn,
-				struct smb2_encryption_neg_context *pneg_ctxt,
-				int ctxt_len)
+static __le32 decode_encrypt_ctxt(struct ksmbd_conn *conn,
+				  struct smb2_encryption_neg_context *pneg_ctxt,
+				  int ctxt_len)
 {
 	int cph_cnt;
 	int i, cphs_size;
 
 	if (sizeof(struct smb2_encryption_neg_context) > ctxt_len) {
 		pr_err("Invalid SMB2_ENCRYPTION_CAPABILITIES context size\n");
-		return;
+		return STATUS_INVALID_PARAMETER;
 	}
 
 	conn->cipher_type = 0;
 
 	cph_cnt = le16_to_cpu(pneg_ctxt->CipherCount);
+	if (!cph_cnt)
+		return STATUS_INVALID_PARAMETER;
+
 	cphs_size = cph_cnt * sizeof(__le16);
 
 	if (sizeof(struct smb2_encryption_neg_context) + cphs_size >
 	    ctxt_len) {
 		pr_err("Invalid cipher count(%d)\n", cph_cnt);
-		return;
+		return STATUS_INVALID_PARAMETER;
 	}
 
 	if (server_conf.flags & KSMBD_GLOBAL_FLAG_SMB2_ENCRYPTION_OFF)
-		return;
+		return STATUS_SUCCESS;
 
 	for (i = 0; i < cph_cnt; i++) {
 		if (pneg_ctxt->Ciphers[i] == SMB2_ENCRYPTION_AES128_GCM ||
@@ -1833,6 +1836,8 @@ static void decode_encrypt_ctxt(struct ksmbd_conn *conn,
 			break;
 		}
 	}
+
+	return STATUS_SUCCESS;
 }
 
 /**
@@ -1917,26 +1922,29 @@ static __le32 decode_compress_ctxt(struct ksmbd_conn *conn,
 	return STATUS_SUCCESS;
 }
 
-static void decode_sign_cap_ctxt(struct ksmbd_conn *conn,
-				 struct smb2_signing_capabilities *pneg_ctxt,
-				 int ctxt_len)
+static __le32 decode_sign_cap_ctxt(struct ksmbd_conn *conn,
+				   struct smb2_signing_capabilities *pneg_ctxt,
+				   int ctxt_len)
 {
 	int sign_algo_cnt;
 	int i, sign_alos_size;
 
 	if (sizeof(struct smb2_signing_capabilities) > ctxt_len) {
 		pr_err("Invalid SMB2_SIGNING_CAPABILITIES context length\n");
-		return;
+		return STATUS_INVALID_PARAMETER;
 	}
 
 	conn->signing_negotiated = false;
 	sign_algo_cnt = le16_to_cpu(pneg_ctxt->SigningAlgorithmCount);
+	if (!sign_algo_cnt)
+		return STATUS_INVALID_PARAMETER;
+
 	sign_alos_size = sign_algo_cnt * sizeof(__le16);
 
 	if (sizeof(struct smb2_signing_capabilities) + sign_alos_size >
 	    ctxt_len) {
 		pr_err("Invalid signing algorithm count(%d)\n", sign_algo_cnt);
-		return;
+		return STATUS_INVALID_PARAMETER;
 	}
 
 	for (i = 0; i < sign_algo_cnt; i++) {
@@ -1950,6 +1958,8 @@ static void decode_sign_cap_ctxt(struct ksmbd_conn *conn,
 			break;
 		}
 	}
+
+	return STATUS_SUCCESS;
 }
 
 /**
@@ -2003,10 +2013,10 @@ static __le32 deassemble_neg_contexts(struct ksmbd_conn *conn,
 	unsigned int neg_ctxt_cnt = le16_to_cpu(req->NegotiateContextCount);
 	__le32 status = STATUS_INVALID_PARAMETER;
 	int compress_ctxt_cnt = 0, rdma_transform_ctxt_cnt = 0;
-	bool posix_ctxt_seen = false;
+	bool posix_ctxt_seen = false, enc_ctxt_seen = false;
 
 	ksmbd_debug(SMB, "decoding %d negotiate contexts\n", neg_ctxt_cnt);
-	if (len_of_smb <= offset) {
+	if ((offset & 7) || len_of_smb <= offset) {
 		ksmbd_debug(SMB, "Invalid response: negotiate context offset\n");
 		return status;
 	}
@@ -2016,21 +2026,27 @@ static __le32 deassemble_neg_contexts(struct ksmbd_conn *conn,
 	while (i++ < neg_ctxt_cnt) {
 		int clen, ctxt_len;
 
-		if (len_of_ctxts < (int)sizeof(struct smb2_neg_context))
+		if (len_of_ctxts < (int)sizeof(struct smb2_neg_context)) {
+			status = STATUS_INVALID_PARAMETER;
 			break;
+		}
 
 		pctx = (struct smb2_neg_context *)((char *)pctx + offset);
 		clen = le16_to_cpu(pctx->DataLength);
 		ctxt_len = clen + sizeof(struct smb2_neg_context);
 
-		if (ctxt_len > len_of_ctxts)
+		if (ctxt_len > len_of_ctxts) {
+			status = STATUS_INVALID_PARAMETER;
 			break;
+		}
 
 		if (pctx->ContextType == SMB2_PREAUTH_INTEGRITY_CAPABILITIES) {
 			ksmbd_debug(SMB,
 				    "deassemble SMB2_PREAUTH_INTEGRITY_CAPABILITIES context\n");
-			if (conn->preauth_info->Preauth_HashId)
+			if (conn->preauth_info->Preauth_HashId) {
+				status = STATUS_INVALID_PARAMETER;
 				break;
+			}
 
 			status = decode_preauth_ctxt(conn,
 						     (struct smb2_preauth_neg_context *)pctx,
@@ -2040,12 +2056,17 @@ static __le32 deassemble_neg_contexts(struct ksmbd_conn *conn,
 		} else if (pctx->ContextType == SMB2_ENCRYPTION_CAPABILITIES) {
 			ksmbd_debug(SMB,
 				    "deassemble SMB2_ENCRYPTION_CAPABILITIES context\n");
-			if (conn->cipher_type)
+			if (enc_ctxt_seen) {
+				status = STATUS_INVALID_PARAMETER;
 				break;
+			}
+			enc_ctxt_seen = true;
 
-			decode_encrypt_ctxt(conn,
-					    (struct smb2_encryption_neg_context *)pctx,
-					    ctxt_len);
+			status = decode_encrypt_ctxt(conn,
+						     (struct smb2_encryption_neg_context *)pctx,
+						     ctxt_len);
+			if (status != STATUS_SUCCESS)
+				break;
 		} else if (pctx->ContextType == SMB2_COMPRESSION_CAPABILITIES) {
 			ksmbd_debug(SMB,
 				    "deassemble SMB2_COMPRESSION_CAPABILITIES context\n");
@@ -2088,15 +2109,21 @@ static __le32 deassemble_neg_contexts(struct ksmbd_conn *conn,
 			ksmbd_debug(SMB,
 				    "deassemble SMB2_SIGNING_CAPABILITIES context\n");
 
-			decode_sign_cap_ctxt(conn,
-					     (struct smb2_signing_capabilities *)pctx,
-					     ctxt_len);
+			status = decode_sign_cap_ctxt(conn,
+						      (struct smb2_signing_capabilities *)pctx,
+						      ctxt_len);
+			if (status != STATUS_SUCCESS)
+				break;
 		}
 
 		/* offsets must be 8 byte aligned */
 		offset = (ctxt_len + 7) & ~0x7;
 		len_of_ctxts -= offset;
 	}
+
+	if (status == STATUS_SUCCESS && !conn->preauth_info->Preauth_HashId)
+		return STATUS_INVALID_PARAMETER;
+
 	return status;
 }
 
@@ -2165,6 +2192,16 @@ int smb2_handle_negotiate(struct ksmbd_work *work)
 	}
 
 	conn->cli_cap = le32_to_cpu(req->Capabilities);
+	conn->cipher_type = 0;
+	conn->compress_algorithm = SMB3_COMPRESS_NONE;
+	conn->compress_chained = false;
+	conn->compress_pattern = false;
+	conn->rdma_transform_negotiated = false;
+	conn->rdma_transform_ids = 0;
+	conn->posix_ext_supported = false;
+	conn->signing_negotiated = false;
+	conn->signing_algorithm = SIGNING_ALG_AES_CMAC_LE;
+
 	switch (conn->dialect) {
 	case SMB311_PROT_ID:
 		conn->preauth_info =
@@ -4338,9 +4375,8 @@ static int parse_durable_handle_context(struct ksmbd_work *work,
 			break;
 		}
 		case DURABLE_REQ:
-			if (dh_info->type == DURABLE_RECONN)
-				goto out;
-			if (dh_info->type == DURABLE_RECONN_V2 ||
+			if (dh_info->type == DURABLE_RECONN ||
+			    dh_info->type == DURABLE_RECONN_V2 ||
 			    dh_info->type == DURABLE_REQ_V2) {
 				err = -EINVAL;
 				goto out;
@@ -4575,7 +4611,7 @@ int smb2_open(struct ksmbd_work *work)
 
 	WORK_BUFFERS(work, req, rsp);
 
-	if (req->hdr.NextCommand && !work->next_smb2_rcv_hdr_off &&
+	if (!work->next_smb2_rcv_hdr_off &&
 	    (req->hdr.Flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
 		ksmbd_debug(SMB, "invalid flag in chained command\n");
 		rsp->hdr.Status = STATUS_INVALID_PARAMETER;
@@ -4762,7 +4798,7 @@ int smb2_open(struct ksmbd_work *work)
 		goto err_out2;
 	}
 
-	if (req->CreateOptions && !(req->CreateOptions & CREATE_OPTIONS_MASK_LE)) {
+	if (req->CreateOptions & ~CREATE_OPTIONS_MASK_LE) {
 		pr_err("Invalid create options : 0x%x\n",
 		       le32_to_cpu(req->CreateOptions));
 		rc = -EINVAL;
