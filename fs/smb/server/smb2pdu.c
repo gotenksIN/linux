@@ -3710,6 +3710,47 @@ static bool smb2_is_private_ea(const char *name, size_t name_len)
 	return false;
 }
 
+static int smb2_validate_ea_list(struct smb2_ea_info *eabuf,
+				 unsigned int buf_len)
+{
+	unsigned int next;
+
+	if (buf_len < sizeof(struct smb2_ea_info))
+		return -EINVAL;
+
+	for (;;) {
+		unsigned int entry_len;
+
+		entry_len = sizeof(struct smb2_ea_info) +
+			    eabuf->EaNameLength + 1 +
+			    le16_to_cpu(eabuf->EaValueLength);
+		if (buf_len < entry_len)
+			return -EINVAL;
+
+		if (eabuf->EaNameLength) {
+			if (eabuf->name[eabuf->EaNameLength])
+				return -EBADMSG;
+			if (eabuf->EaNameLength >
+			    XATTR_NAME_MAX - XATTR_USER_PREFIX_LEN)
+				return -EINVAL;
+			if (smb2_is_private_ea(eabuf->name,
+					       eabuf->EaNameLength))
+				return -EACCES;
+		}
+
+		next = le32_to_cpu(eabuf->NextEntryOffset);
+		if (!next)
+			break;
+		if ((next & 3) || next < entry_len || next > buf_len ||
+		    buf_len - next < sizeof(struct smb2_ea_info))
+			return -EINVAL;
+		buf_len -= next;
+		eabuf = (struct smb2_ea_info *)((char *)eabuf + next);
+	}
+
+	return 0;
+}
+
 /**
  * smb2_set_ea() - handler for setting extended attributes using set
  *		info command
@@ -3941,6 +3982,41 @@ static int smb2_remove_smb_xattrs(const struct path *path)
 				ksmbd_debug(SMB, "remove xattr failed : %s\n",
 					    name);
 		}
+	}
+out:
+	kvfree(xattr_list);
+	return err;
+}
+
+static int smb2_remove_user_eas(const struct path *path)
+{
+	const struct mnt_idmap *idmap = mnt_idmap(path->mnt);
+	char *name, *xattr_list = NULL;
+	ssize_t xattr_list_len;
+	int err = 0;
+
+	xattr_list_len = ksmbd_vfs_listxattr(path->dentry, &xattr_list);
+	if (xattr_list_len < 0) {
+		err = xattr_list_len;
+		goto out;
+	}
+	if (!xattr_list_len)
+		goto out;
+
+	for (name = xattr_list; name - xattr_list < xattr_list_len;
+	     name += strlen(name) + 1) {
+		size_t name_len = strlen(name);
+
+		if (name_len <= XATTR_USER_PREFIX_LEN ||
+		    strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
+			continue;
+		if (smb2_is_private_ea(&name[XATTR_USER_PREFIX_LEN],
+				       name_len - XATTR_USER_PREFIX_LEN))
+			continue;
+
+		err = ksmbd_vfs_remove_xattr(idmap, path, name, true);
+		if (err)
+			break;
 	}
 out:
 	kvfree(xattr_list);
@@ -5546,9 +5622,91 @@ resolve_path:
 	}
 
 	if (need_truncate) {
+		if (file_present &&
+		    (file_info == FILE_SUPERSEDED ||
+		     file_info == FILE_OVERWRITTEN)) {
+			if (ea_buf) {
+				u32 ea_len = le32_to_cpu(ea_buf->ccontext.DataLength);
+
+				rc = smb2_validate_ea_list(&ea_buf->ea, ea_len);
+				if (rc)
+					goto err_out;
+			}
+			if (file_info == FILE_SUPERSEDED &&
+			    req->CreateContextsOffset) {
+				context = smb2_find_context_vals(req,
+								 SMB2_CREATE_SD_BUFFER,
+								 4);
+				if (IS_ERR(context)) {
+					rc = PTR_ERR(context);
+					goto err_out;
+				}
+				if (context) {
+					struct create_sd_buf_req *sd_buf =
+						(struct create_sd_buf_req *)context;
+					struct smb_fattr fattr = {{0}};
+					struct smb_ntsd *sd_copy;
+					u32 sd_len = le32_to_cpu(sd_buf->ccontext.DataLength);
+
+					if (le16_to_cpu(context->DataOffset) +
+					    le32_to_cpu(context->DataLength) <
+					    sizeof(struct create_sd_buf_req)) {
+						rc = -EINVAL;
+						goto err_out;
+					}
+					sd_copy = kmemdup(&sd_buf->ntsd, sd_len,
+							  KSMBD_DEFAULT_GFP);
+					if (!sd_copy) {
+						rc = -ENOMEM;
+						goto err_out;
+					}
+					fattr.cf_uid = INVALID_UID;
+					fattr.cf_gid = INVALID_GID;
+					fattr.cf_mode = d_inode(path.dentry)->i_mode;
+					rc = parse_sec_desc(idmap, sd_copy,
+							    sd_len, &fattr);
+					kfree(sd_copy);
+					posix_acl_release(fattr.cf_acls);
+					posix_acl_release(fattr.cf_dacls);
+					if (rc)
+						goto err_out;
+				}
+			}
+		}
+
 		rc = smb2_create_truncate(&fp->filp->f_path);
 		if (rc)
 			goto err_out;
+
+		if (file_present &&
+		    (file_info == FILE_SUPERSEDED ||
+		     file_info == FILE_OVERWRITTEN)) {
+			rc = smb2_remove_user_eas(&path);
+			if (rc == -EOPNOTSUPP)
+				rc = 0;
+			if (rc)
+				goto err_out;
+
+			if (ea_buf) {
+				rc = smb2_set_ea(&ea_buf->ea,
+						 le32_to_cpu(ea_buf->ccontext.DataLength),
+						 &path, true);
+				if (rc == -EOPNOTSUPP)
+					rc = 0;
+				else if (rc)
+					goto err_out;
+			}
+
+			if (file_info == FILE_SUPERSEDED) {
+				rc = smb2_create_sd_buffer(work, req, &path);
+				if (rc == -ENOENT)
+					rc = 0;
+				else if (rc)
+					goto err_out;
+				else
+					maximal_access = 0;
+			}
+		}
 	}
 
 	if (req->CreateContextsOffset) {
