@@ -13360,7 +13360,7 @@ int smb3_check_sign_req(struct ksmbd_work *work)
 	struct smb2_hdr *hdr;
 	struct channel *chann;
 	char signature_req[SMB2_SIGNATURE_SIZE];
-	char signature[SMB2_CMACAES_SIZE];
+	char signature[SMB2_HMACSHA256_SIZE];
 	struct kvec iov[1];
 	size_t len;
 
@@ -13400,7 +13400,12 @@ int smb3_check_sign_req(struct ksmbd_work *work)
 	iov[0].iov_base = (char *)&hdr->ProtocolId;
 	iov[0].iov_len = len;
 
-	ksmbd_sign_smb3_pdu(conn, signing_key, iov, 1, signature);
+	if (((conn->dialect >= SMB30_PROT_ID) ?
+	     conn->signing_algorithm : work->sess->signing_algorithm) ==
+	    SIGNING_ALG_HMAC_SHA256_LE)
+		ksmbd_sign_smb2_pdu(conn, signing_key, iov, 1, signature);
+	else
+		ksmbd_sign_smb3_pdu(conn, signing_key, iov, 1, signature);
 
 	if (crypto_memneq(signature, signature_req, SMB2_SIGNATURE_SIZE)) {
 		pr_err("bad smb2 signature\n");
@@ -13420,7 +13425,7 @@ void smb3_set_sign_rsp(struct ksmbd_work *work)
 	struct ksmbd_conn *conn = work->conn;
 	struct smb2_hdr *hdr;
 	struct channel *chann;
-	char signature[SMB2_CMACAES_SIZE];
+	char signature[SMB2_HMACSHA256_SIZE];
 	struct kvec *iov;
 	u16 command;
 	int n_vec;
@@ -13448,7 +13453,12 @@ void smb3_set_sign_rsp(struct ksmbd_work *work)
 
 	iov = smb2_get_sign_rsp_iov(work, hdr, &n_vec);
 
-	ksmbd_sign_smb3_pdu(conn, signing_key, iov, n_vec, signature);
+	if (((conn->dialect >= SMB30_PROT_ID) ?
+	     conn->signing_algorithm : work->sess->signing_algorithm) ==
+	    SIGNING_ALG_HMAC_SHA256_LE)
+		ksmbd_sign_smb2_pdu(conn, signing_key, iov, n_vec, signature);
+	else
+		ksmbd_sign_smb3_pdu(conn, signing_key, iov, n_vec, signature);
 	memcpy(hdr->Signature, signature, SMB2_SIGNATURE_SIZE);
 }
 
