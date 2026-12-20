@@ -13029,9 +13029,10 @@ static void smb21_lease_break_ack(struct ksmbd_work *work)
 	ksmbd_debug(OPLOCK, "smb21 lease break, lease state(0x%x)\n",
 		    le32_to_cpu(req->LeaseState));
 	opinfo = lookup_lease_in_table(conn, req->LeaseKey);
-	if (!opinfo) {
+	if (IS_ERR_OR_NULL(opinfo)) {
 		ksmbd_debug(OPLOCK, "file not opened\n");
-		rsp->hdr.Status = STATUS_UNSUCCESSFUL;
+		rsp->hdr.Status = opinfo ? STATUS_UNSUCCESSFUL :
+					   STATUS_OBJECT_NAME_NOT_FOUND;
 		smb2_set_err_rsp(work);
 		return;
 	}

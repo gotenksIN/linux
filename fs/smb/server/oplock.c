@@ -1260,8 +1260,7 @@ static int smb2_break_notify(struct oplock_info *opinfo, struct ksmbd_inode *ci,
 				lease->epoch++;
 			lease_rsp->Epoch = cpu_to_le16(lease->epoch);
 		}
-		if (lease->state & (SMB2_LEASE_WRITE_CACHING_LE |
-				    SMB2_LEASE_HANDLE_CACHING_LE))
+		if (expect_ack)
 			lease_rsp->Flags = SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED;
 		memcpy(lease_rsp->LeaseKey, lease->lease_key, SMB2_LEASE_KEY_SIZE);
 		lease_rsp->CurrentLeaseState = lease->state;
@@ -2743,6 +2742,7 @@ found:
 		if (!(lease->state & (SMB2_LEASE_HANDLE_CACHING_LE |
 				      SMB2_LEASE_WRITE_CACHING_LE))) {
 			spin_unlock(&lease->lock);
+			ret_op = ERR_PTR(-EINVAL);
 			break;
 		}
 
@@ -2760,6 +2760,7 @@ found:
 			ksmbd_debug(OPLOCK, "found opinfo\n");
 			goto out;
 		}
+		ret_op = ERR_PTR(-EINVAL);
 		break;
 	}
 
