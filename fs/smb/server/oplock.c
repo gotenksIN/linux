@@ -336,18 +336,25 @@ static void free_opinfo(struct oplock_info *opinfo)
 	call_rcu(&opinfo->rcu, free_opinfo_rcu);
 }
 
-void lease_update_oplock_levels(struct lease *lease)
+static void lease_update_oplock_levels_locked(struct lease *lease)
 {
 	struct oplock_info *opinfo;
 	__u8 level;
 
+	lockdep_assert_held(&lease->lock);
+
+	level = smb2_map_lease_to_oplock(lease->state);
+	list_for_each_entry(opinfo, &lease->open_list, lease_entry)
+		WRITE_ONCE(opinfo->level, level);
+}
+
+void lease_update_oplock_levels(struct lease *lease)
+{
 	if (!lease)
 		return;
 
-	level = smb2_map_lease_to_oplock(lease->state);
 	spin_lock(&lease->lock);
-	list_for_each_entry(opinfo, &lease->open_list, lease_entry)
-		opinfo->level = level;
+	lease_update_oplock_levels_locked(lease);
 	spin_unlock(&lease->lock);
 }
 
@@ -572,39 +579,21 @@ int opinfo_read_to_none(struct oplock_info *opinfo)
 int lease_read_to_write(struct oplock_info *opinfo)
 {
 	struct lease *lease = opinfo->o_lease;
+	int ret = 0;
 
+	spin_lock(&lease->lock);
 	if (!(lease->state & SMB2_LEASE_READ_CACHING_LE)) {
 		ksmbd_debug(OPLOCK, "bad lease state(0x%x)\n", lease->state);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	lease->new_state = SMB2_LEASE_NONE_LE;
 	lease->state |= SMB2_LEASE_WRITE_CACHING_LE;
-	lease_update_oplock_levels(lease);
-	return 0;
-}
-
-/**
- * lease_none_upgrade() - upgrade lease state from none
- * @opinfo:	current lease info
- * @new_state:	new lease state
- *
- * Return:	0 on success, otherwise -EINVAL
- */
-static int lease_none_upgrade(struct oplock_info *opinfo, __le32 new_state)
-{
-	struct lease *lease = opinfo->o_lease;
-
-	if (!(lease->state == SMB2_LEASE_NONE_LE)) {
-		ksmbd_debug(OPLOCK, "bad lease state(0x%x)\n", lease->state);
-		return -EINVAL;
-	}
-
-	lease->new_state = SMB2_LEASE_NONE_LE;
-	lease->state = new_state;
-	lease_update_oplock_levels(lease);
-
-	return 0;
+	lease_update_oplock_levels_locked(lease);
+out:
+	spin_unlock(&lease->lock);
+	return ret;
 }
 
 /**
@@ -741,6 +730,22 @@ static inline int compare_guid_key(struct oplock_info *opinfo,
 	return ret;
 }
 
+static bool lease_has_pending_break(struct lease *lease)
+{
+	struct oplock_info *open;
+
+	lockdep_assert_held(&lease->lock);
+
+	if (lease->breaking)
+		return true;
+	list_for_each_entry(open, &lease->open_list, lease_entry) {
+		if (test_bit(0, &open->pending_break) ||
+		    atomic_read(&open->breaking_cnt))
+			return true;
+	}
+	return false;
+}
+
 /**
  * same_client_has_lease() - check whether current lease request is
  *		from lease owner of file
@@ -773,48 +778,46 @@ static struct oplock_info *same_client_has_lease(struct ksmbd_inode *ci,
 		lease = opinfo->o_lease;
 
 		ret = compare_guid_key(opinfo, client_guid, lctx->lease_key);
-		if (ret) {
-			if (!atomic_inc_not_zero(&opinfo->refcount))
-				continue;
-			if (m_opinfo)
-				opinfo_put(m_opinfo);
-			m_opinfo = opinfo;
+		if (!ret)
+			continue;
+		if (!atomic_inc_not_zero(&opinfo->refcount))
+			continue;
+		m_opinfo = opinfo;
 
-			/* skip upgrading lease about breaking lease */
-			if (atomic_read(&opinfo->breaking_cnt))
-				continue;
+		spin_lock(&lease->lock);
+		/* skip upgrading lease about breaking lease */
+		if (!lease_has_pending_break(lease)) {
+			int open_cnt = atomic_read(&ci->op_count) +
+				       atomic_read(&ci->sop_count);
+			__le32 new_state = lease->state;
 
 			/* upgrading lease */
-			if ((atomic_read(&ci->op_count) +
-			     atomic_read(&ci->sop_count)) == 1) {
-				if (lease->state != SMB2_LEASE_NONE_LE &&
-				    lease->state == (lctx->req_state & lease->state)) {
-					lease->epoch++;
-					lease->state |= lctx->req_state;
-					if (lctx->req_state &
-						SMB2_LEASE_WRITE_CACHING_LE)
-						lease_read_to_write(opinfo);
-
-				}
-			} else if ((atomic_read(&ci->op_count) +
-				    atomic_read(&ci->sop_count)) > 1) {
-				if (lctx->req_state ==
-				    (SMB2_LEASE_READ_CACHING_LE |
-				     SMB2_LEASE_HANDLE_CACHING_LE)) {
-					if (lease->state != lctx->req_state) {
-						lease->epoch++;
-						lease->state = lctx->req_state;
-						lease_update_oplock_levels(lease);
-					}
-				}
+			if (open_cnt == 1) {
+				if (lease->state == SMB2_LEASE_NONE_LE &&
+				    lctx->req_state)
+					new_state = lctx->req_state;
+				else if (lease->state != SMB2_LEASE_NONE_LE &&
+					 lease->state ==
+					 (lctx->req_state & lease->state))
+					new_state = lease->state |
+						    lctx->req_state;
+			} else if (open_cnt > 1 &&
+				   lease->state == SMB2_LEASE_READ_CACHING_LE &&
+				   lctx->req_state ==
+				   (SMB2_LEASE_READ_CACHING_LE |
+				    SMB2_LEASE_HANDLE_CACHING_LE)) {
+				new_state = lctx->req_state;
 			}
 
-			if (lctx->req_state && lease->state ==
-			    SMB2_LEASE_NONE_LE) {
+			if (new_state != lease->state) {
 				lease->epoch++;
-				lease_none_upgrade(opinfo, lctx->req_state);
+				lease->new_state = SMB2_LEASE_NONE_LE;
+				lease->state = new_state;
+				lease_update_oplock_levels_locked(lease);
 			}
 		}
+		spin_unlock(&lease->lock);
+		break;
 	}
 	up_read(&ci->m_lock);
 
@@ -1737,25 +1740,40 @@ out:
 	return err;
 }
 
-static void add_lease_global_list(struct lease *lease, struct ksmbd_conn *conn,
-				  struct lease_table *new_lb)
+static int add_lease_global_list(struct lease *lease, struct ksmbd_conn *conn,
+				 struct lease_table *new_lb)
 {
 	struct lease_table *lb;
+	struct lease *existing;
 
 	write_lock(&lease_list_lock);
 	list_for_each_entry(lb, &lease_table_list, l_entry) {
 		if (!memcmp(lb->client_guid, conn->ClientGUID,
 			    SMB2_CLIENT_GUID_SIZE)) {
+			list_for_each_entry(existing, &lb->lease_list,
+					    l_entry) {
+				if (existing->ci == lease->ci)
+					continue;
+				if (!memcmp(existing->lease_key,
+					    lease->lease_key,
+					    SMB2_LEASE_KEY_SIZE)) {
+					write_unlock(&lease_list_lock);
+					ksmbd_debug(OPLOCK,
+						    "found same lease key is already used in other files\n");
+					return -EINVAL;
+				}
+			}
 			lease_add_table(lease, lb);
 			write_unlock(&lease_list_lock);
 			free_lease_table(new_lb);
-			return;
+			return 0;
 		}
 	}
 
 	lease_add_table(lease, new_lb);
 	list_add(&new_lb->l_entry, &lease_table_list);
 	write_unlock(&lease_list_lock);
+	return 0;
 }
 
 static void set_oplock_level(struct oplock_info *opinfo, int level,
@@ -1937,7 +1955,9 @@ int smb_grant_oplock(struct ksmbd_work *work, int req_op_level, u64 pid,
 			lease_put(opinfo->o_lease);
 			lease_get(m_opinfo->o_lease);
 			opinfo->o_lease = m_opinfo->o_lease;
+			spin_lock(&opinfo->o_lease->lock);
 			opinfo->level = m_opinfo->level;
+			spin_unlock(&opinfo->o_lease->lock);
 			new_lease = false;
 			opinfo_put(m_opinfo);
 			goto out;
@@ -2056,13 +2076,15 @@ out:
 			err = -ENOMEM;
 			goto err_out;
 		}
+		err = add_lease_global_list(opinfo->o_lease, opinfo->conn,
+					    new_lb);
+		if (err)
+			goto err_out;
 	}
 
 	opinfo_count_inc(fp);
 	opinfo_add(opinfo, fp);
 
-	if (new_lease)
-		add_lease_global_list(opinfo->o_lease, opinfo->conn, new_lb);
 	if (opinfo->is_lease)
 		lease_add_open(opinfo->o_lease, opinfo);
 
