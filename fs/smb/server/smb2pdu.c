@@ -8827,12 +8827,6 @@ static int smb2_get_info_sec(struct ksmbd_work *work,
 		return -EACCES;
 	}
 
-	if (le32_to_cpu(req->OutputBufferLength) < sizeof(struct smb_ntsd)) {
-		rsp->hdr.Status = STATUS_BUFFER_TOO_SMALL;
-		ksmbd_fd_put(work, fp);
-		return -ENOSPC;
-	}
-
 	idmap = file_mnt_idmap(fp->filp);
 	inode = file_inode(fp->filp);
 	rc = ksmbd_acls_fattr(&fattr, idmap, inode);
@@ -8883,13 +8877,28 @@ release_acl:
 	if (rc)
 		goto err_out;
 
-	rsp->OutputBufferLength = cpu_to_le32(secdesclen);
-	rc = buffer_check_err(le32_to_cpu(req->OutputBufferLength),
-			      le32_to_cpu(rsp->OutputBufferLength),
-			      rsp);
-	if (rc)
-		goto err_out;
+	if (le32_to_cpu(req->OutputBufferLength) < secdesclen) {
+		struct smb2_err_rsp *err_rsp = (struct smb2_err_rsp *)rsp;
 
+		err_rsp->hdr.Status = STATUS_BUFFER_TOO_SMALL;
+		err_rsp->StructureSize = SMB2_ERROR_STRUCTURE_SIZE2_LE;
+		err_rsp->ErrorContextCount = 0;
+		err_rsp->Reserved = 0;
+		err_rsp->ByteCount = cpu_to_le32(sizeof(__le32));
+		put_unaligned_le32(secdesclen, err_rsp->ErrorData);
+		kvfree(pntsd);
+		return ksmbd_iov_pin_rsp(work, (void *)err_rsp,
+					 offsetof(struct smb2_err_rsp,
+						  ErrorData) + sizeof(__le32));
+	}
+
+	if (secdesclen > max_len) {
+		rsp->hdr.Status = STATUS_BUFFER_TOO_SMALL;
+		rc = -ENOSPC;
+		goto err_out;
+	}
+
+	rsp->OutputBufferLength = cpu_to_le32(secdesclen);
 	rc = ksmbd_iov_pin_rsp_read(work, (void *)rsp,
 			offsetof(struct smb2_query_info_rsp, Buffer),
 			pntsd, secdesclen);
