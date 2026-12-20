@@ -419,7 +419,7 @@ static struct smb_version_ops smb1_server_ops = {
 	.set_rsp_status = set_smb1_rsp_status,
 };
 
-static struct smb_version_values smb1_server_values = {
+static const struct smb_version_values smb1_server_values = {
 	.max_credits = SMB2_MAX_CREDITS,
 };
 
@@ -438,6 +438,7 @@ static int init_smb1_server(struct ksmbd_conn *conn)
 	conn->ops = &smb1_server_ops;
 	conn->cmds = smb1_server_cmds;
 	conn->max_cmds = ARRAY_SIZE(smb1_server_cmds);
+	conn->srv_cap = conn->vals->req_capabilities;
 	return 0;
 }
 

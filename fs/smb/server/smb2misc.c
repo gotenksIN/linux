@@ -396,7 +396,7 @@ static int smb2_check_sequence_number(struct ksmbd_work *work,
 	 * numbers; every other request consumes exactly one.
 	 */
 	charge = le16_to_cpu(hdr->CreditCharge);
-	if (!(conn->vals->req_capabilities & SMB2_GLOBAL_CAP_LARGE_MTU) ||
+	if (!(conn->srv_cap & SMB2_GLOBAL_CAP_LARGE_MTU) ||
 	    charge == 0)
 		charge = 1;
 
@@ -549,7 +549,7 @@ int ksmbd_smb2_check_message(struct ksmbd_work *work)
 	}
 
 validate_credit:
-	if ((work->conn->vals->req_capabilities & SMB2_GLOBAL_CAP_LARGE_MTU) &&
+	if ((work->conn->srv_cap & SMB2_GLOBAL_CAP_LARGE_MTU) &&
 	    smb2_validate_credit_charge(work, hdr))
 		return 1;
 

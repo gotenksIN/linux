@@ -163,7 +163,7 @@ static int show_proc_session(struct seq_file *m, void *v)
 		ksmbd_proc_show_flag_names(m,
 				ksmbd_sess_cap_const_names,
 				ARRAY_SIZE(ksmbd_sess_cap_const_names),
-				chan->conn->vals->req_capabilities);
+				chan->conn->srv_cap);
 		seq_putc(m, '\n');
 		seq_printf(m, "posix_extensions:\t%s\n",
 			   chan->conn->posix_ext_supported ? "yes" : "no");

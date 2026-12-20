@@ -54,13 +54,14 @@ struct ksmbd_conn_stats {
 struct ksmbd_transport;
 
 struct ksmbd_conn {
-	struct smb_version_values	*vals;
+	const struct smb_version_values	*vals;
 	struct smb_version_ops		*ops;
 	struct smb_version_cmds		*cmds;
 	unsigned int			max_cmds;
 	struct mutex			srv_mutex;
 	int				status;
 	unsigned int			cli_cap;
+	unsigned int			srv_cap;
 	bool				stop_called;
 	union {
 		__be32			inet_addr;
