@@ -9615,8 +9615,6 @@ static int set_end_of_file_info(struct ksmbd_work *work, struct ksmbd_file *fp,
 		rc = ksmbd_vfs_truncate(work, fp, newsize);
 		if (rc) {
 			ksmbd_debug(SMB, "truncate failed!, err %d\n", rc);
-			if (rc != -EAGAIN)
-				rc = -EBADF;
 			return rc;
 		}
 	}
@@ -9840,9 +9838,16 @@ static int smb2_set_info_sec(struct ksmbd_file *fp, int addition_info,
 {
 	struct smb_ntsd *pntsd = (struct smb_ntsd *)buffer;
 
-	fp->saccess |= FILE_SHARE_DELETE_LE;
+	if ((addition_info & DACL_SECINFO) &&
+	    !(fp->daccess & FILE_WRITE_DAC_LE))
+		return -EACCES;
 
-	if (!(fp->daccess & (FILE_WRITE_DAC_LE | FILE_WRITE_OWNER_LE)))
+	if ((addition_info & (OWNER_SECINFO | GROUP_SECINFO)) &&
+	    !(fp->daccess & FILE_WRITE_OWNER_LE))
+		return -EACCES;
+
+	if (!(addition_info & (OWNER_SECINFO | GROUP_SECINFO | DACL_SECINFO)) &&
+	    !(fp->daccess & (FILE_WRITE_DAC_LE | FILE_WRITE_OWNER_LE)))
 		return -EACCES;
 
 	return set_info_sec(fp->conn, fp->tcon, &fp->filp->f_path, pntsd,
@@ -9942,36 +9947,43 @@ int smb2_set_info(struct ksmbd_work *work)
 	return 0;
 
 err_out:
-	if (rc == -EACCES || rc == -EPERM || rc == -EXDEV) {
+	if (rc == -EACCES || rc == -EPERM) {
 		if (fp && req->InfoType == SMB2_O_INFO_FILE &&
 		    req->FileInfoClass == FILE_DISPOSITION_INFORMATION &&
-		    fp->f_ci->m_fattr & FILE_ATTRIBUTE_READONLY_LE)
+		    (fp->daccess & FILE_DELETE_LE) &&
+		    (fp->f_ci->m_fattr & FILE_ATTRIBUTE_READONLY_LE))
 			rsp->hdr.Status = STATUS_CANNOT_DELETE;
 		else
 			rsp->hdr.Status = STATUS_ACCESS_DENIED;
-	}
-	else if (rc == -EINVAL)
+	} else if (rc == -EXDEV) {
+		rsp->hdr.Status = STATUS_NOT_SAME_DEVICE;
+	} else if (rc == -EISDIR) {
+		rsp->hdr.Status = STATUS_FILE_IS_A_DIRECTORY;
+	} else if (rc == -ENOTDIR) {
+		rsp->hdr.Status = STATUS_NOT_A_DIRECTORY;
+	} else if (rc == -EINVAL) {
 		rsp->hdr.Status = STATUS_INVALID_PARAMETER;
-	else if (rc == -EBADMSG)
+	} else if (rc == -EBADMSG) {
 		rsp->hdr.Status = STATUS_EA_LIST_INCONSISTENT;
-	else if (rc == -EMSGSIZE)
+	} else if (rc == -EMSGSIZE) {
 		rsp->hdr.Status = STATUS_INFO_LENGTH_MISMATCH;
-	else if (rc == -ENOSPC || rc == -EFBIG)
+	} else if (rc == -ENOSPC || rc == -EFBIG) {
 		rsp->hdr.Status = STATUS_DISK_FULL;
-	else if (rc == -ESHARE)
+	} else if (rc == -ESHARE) {
 		rsp->hdr.Status = STATUS_SHARING_VIOLATION;
-	else if (rc == -ENOENT)
+	} else if (rc == -ENOENT) {
 		rsp->hdr.Status = STATUS_OBJECT_NAME_INVALID;
-	else if (rc == -EBUSY || rc == -ENOTEMPTY)
+	} else if (rc == -EBUSY || rc == -ENOTEMPTY) {
 		rsp->hdr.Status = STATUS_DIRECTORY_NOT_EMPTY;
-	else if (rc == -EAGAIN && !chseq_err)
+	} else if (rc == -EAGAIN && !chseq_err) {
 		rsp->hdr.Status = STATUS_FILE_LOCK_CONFLICT;
-	else if (rc == -EBADF || rc == -ESTALE)
+	} else if (rc == -EBADF || rc == -ESTALE) {
 		rsp->hdr.Status = STATUS_INVALID_HANDLE;
-	else if (rc == -EEXIST)
+	} else if (rc == -EEXIST) {
 		rsp->hdr.Status = STATUS_OBJECT_NAME_COLLISION;
-	else if (rsp->hdr.Status == 0 || rc == -EOPNOTSUPP)
+	} else if (rsp->hdr.Status == 0 || rc == -EOPNOTSUPP) {
 		rsp->hdr.Status = STATUS_INVALID_INFO_CLASS;
+	}
 	smb2_set_err_rsp(work);
 	ksmbd_fd_put(work, fp);
 	ksmbd_debug(SMB, "error while processing smb2 query rc = %d\n", rc);
