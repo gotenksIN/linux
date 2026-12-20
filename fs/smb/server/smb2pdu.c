@@ -667,9 +667,14 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 	rsp_hdr->NextCommand = 0;
 	rsp_hdr->MessageId = rcv_hdr->MessageId;
 	rsp_hdr->Id.SyncId.ProcessId = rcv_hdr->Id.SyncId.ProcessId;
-	rsp_hdr->Id.SyncId.TreeId = rcv_hdr->Id.SyncId.TreeId;
-	rsp_hdr->SessionId = rcv_hdr->SessionId;
-	memcpy(rsp_hdr->Signature, rcv_hdr->Signature, 16);
+	if ((rcv_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS) && work->tcon)
+		rsp_hdr->Id.SyncId.TreeId = cpu_to_le32(work->tcon->id);
+	else
+		rsp_hdr->Id.SyncId.TreeId = rcv_hdr->Id.SyncId.TreeId;
+	if ((rcv_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS) && work->sess)
+		rsp_hdr->SessionId = cpu_to_le64(work->sess->id);
+	else
+		rsp_hdr->SessionId = rcv_hdr->SessionId;
 }
 
 static bool smb2_compound_has_failed(struct ksmbd_work *work,
@@ -782,7 +787,6 @@ int init_smb2_rsp_hdr(struct ksmbd_work *work)
 	rsp_hdr->Id.SyncId.ProcessId = rcv_hdr->Id.SyncId.ProcessId;
 	rsp_hdr->Id.SyncId.TreeId = rcv_hdr->Id.SyncId.TreeId;
 	rsp_hdr->SessionId = rcv_hdr->SessionId;
-	memcpy(rsp_hdr->Signature, rcv_hdr->Signature, 16);
 
 	return 0;
 }
