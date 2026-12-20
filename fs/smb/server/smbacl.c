@@ -118,6 +118,14 @@ int compare_sids(const struct smb_sid *ctsid, const struct smb_sid *cwsid)
 	return 0; /* sids compare/match */
 }
 
+/* Whether two SIDs are the same SID */
+static bool smb_sid_equal(const struct smb_sid *a, const struct smb_sid *b)
+{
+	if (!a || !b)
+		return false;
+	return a->num_subauth == b->num_subauth && !compare_sids(a, b);
+}
+
 static void smb_copy_sid(struct smb_sid *dst, const struct smb_sid *src)
 {
 	int i;
@@ -485,7 +493,7 @@ static int parse_dacl(const struct mnt_idmap *idmap,
 				le32_to_cpu(ppace[i]->sid.sub_auth[2]);
 			fattr->cf_posix_mode = true;
 			break;
-		} else if (!compare_sids(&ppace[i]->sid, pownersid)) {
+		} else if (smb_sid_equal(&ppace[i]->sid, pownersid)) {
 			acl_mode = access_flags_to_mode(fattr,
 							ppace[i]->access_req,
 							ppace[i]->type);
@@ -496,9 +504,7 @@ static int parse_dacl(const struct mnt_idmap *idmap,
 				mode |= acl_mode;
 			}
 			owner_found = true;
-		} else if (!compare_sids(&ppace[i]->sid, pgrpsid) ||
-			   ppace[i]->sid.sub_auth[ppace[i]->sid.num_subauth - 1] ==
-			    DOMAIN_USER_RID_LE) {
+		} else if (smb_sid_equal(&ppace[i]->sid, pgrpsid)) {
 			acl_mode = access_flags_to_mode(fattr,
 							ppace[i]->access_req,
 							ppace[i]->type);
@@ -508,7 +514,7 @@ static int parse_dacl(const struct mnt_idmap *idmap,
 				mode |= acl_mode;
 			}
 			group_found = true;
-		} else if (!compare_sids(&ppace[i]->sid, &sid_everyone)) {
+		} else if (smb_sid_equal(&ppace[i]->sid, &sid_everyone)) {
 			acl_mode = access_flags_to_mode(fattr,
 							ppace[i]->access_req,
 							ppace[i]->type);
@@ -518,11 +524,11 @@ static int parse_dacl(const struct mnt_idmap *idmap,
 				mode |= acl_mode;
 			}
 			others_found = true;
-		} else if (!compare_sids(&ppace[i]->sid, &creator_owner)) {
+		} else if (smb_sid_equal(&ppace[i]->sid, &creator_owner)) {
 			continue;
-		} else if (!compare_sids(&ppace[i]->sid, &creator_group)) {
+		} else if (smb_sid_equal(&ppace[i]->sid, &creator_group)) {
 			continue;
-		} else if (!compare_sids(&ppace[i]->sid, &sid_authusers)) {
+		} else if (smb_sid_equal(&ppace[i]->sid, &sid_authusers)) {
 			continue;
 		} else {
 			struct smb_fattr temp_fattr;
@@ -537,16 +543,14 @@ static int parse_dacl(const struct mnt_idmap *idmap,
 				continue;
 			}
 
-			acl_state.owner.allow = ((acl_mode & 0700) >> 6) | 0004;
 			acl_state.users->aces[acl_state.users->n].uid =
 				temp_fattr.cf_uid;
 			acl_state.users->aces[acl_state.users->n++].perms.allow =
-				((acl_mode & 0700) >> 6) | 0004;
-			default_acl_state.owner.allow = ((acl_mode & 0700) >> 6) | 0004;
+				(acl_mode & 0700) >> 6;
 			default_acl_state.users->aces[default_acl_state.users->n].uid =
 				temp_fattr.cf_uid;
 			default_acl_state.users->aces[default_acl_state.users->n++].perms.allow =
-				((acl_mode & 0700) >> 6) | 0004;
+				(acl_mode & 0700) >> 6;
 		}
 	}
 	if (fattr->cf_posix_mode) {
@@ -555,16 +559,15 @@ static int parse_dacl(const struct mnt_idmap *idmap,
 	}
 
 	if (owner_found) {
-		/* The owner must be set to at least read-only. */
-		acl_state.owner.allow = ((mode & 0700) >> 6) | 0004;
+		acl_state.owner.allow = (mode & 0700) >> 6;
 		acl_state.users->aces[acl_state.users->n].uid = fattr->cf_uid;
 		acl_state.users->aces[acl_state.users->n++].perms.allow =
-			((mode & 0700) >> 6) | 0004;
-		default_acl_state.owner.allow = ((mode & 0700) >> 6) | 0004;
+			(mode & 0700) >> 6;
+		default_acl_state.owner.allow = (mode & 0700) >> 6;
 		default_acl_state.users->aces[default_acl_state.users->n].uid =
 			fattr->cf_uid;
 		default_acl_state.users->aces[default_acl_state.users->n++].perms.allow =
-			((mode & 0700) >> 6) | 0004;
+			(mode & 0700) >> 6;
 	}
 
 	if (group_found) {
@@ -1312,11 +1315,11 @@ int smb_inherit_dacl(struct ksmbd_conn *conn,
 			flags = 0;
 		}
 
-		if (!compare_sids(&creator_owner, &parent_aces->sid)) {
+		if (smb_sid_equal(&creator_owner, &parent_aces->sid)) {
 			creator = &creator_owner;
 			id_to_sid(uid, SIDOWNER, &owner_sid);
 			psid = &owner_sid;
-		} else if (!compare_sids(&creator_group, &parent_aces->sid)) {
+		} else if (smb_sid_equal(&creator_group, &parent_aces->sid)) {
 			creator = &creator_group;
 			id_to_sid(gid, SIDUNIX_GROUP, &group_sid);
 			psid = &group_sid;
@@ -1391,49 +1394,26 @@ pass:
 		if (le16_to_cpu(parent_pntsd->type) & DACL_AUTO_INHERITED)
 			pntsd->type |= cpu_to_le16(DACL_AUTO_INHERITED);
 		pntsd_size = sizeof(struct smb_ntsd);
-		pntsd->osidoffset = parent_pntsd->osidoffset;
-		pntsd->gsidoffset = parent_pntsd->gsidoffset;
-		pntsd->dacloffset = parent_pntsd->dacloffset;
 
-		if ((u64)le32_to_cpu(pntsd->osidoffset) + powner_sid_size >
-		    pntsd_alloc_size) {
-			rc = -EINVAL;
-			kfree(pntsd);
-			goto free_aces_base;
-		}
-
-		if ((u64)le32_to_cpu(pntsd->gsidoffset) + pgroup_sid_size >
-		    pntsd_alloc_size) {
-			rc = -EINVAL;
-			kfree(pntsd);
-			goto free_aces_base;
-		}
-
-		if ((u64)le32_to_cpu(pntsd->dacloffset) + sizeof(struct smb_acl) + nt_size >
-		    pntsd_alloc_size) {
-			rc = -EINVAL;
-			kfree(pntsd);
-			goto free_aces_base;
-		}
-
-		if (pntsd->osidoffset) {
-			struct smb_sid *owner_sid = (struct smb_sid *)((char *)pntsd +
-					le32_to_cpu(pntsd->osidoffset));
-			memcpy(owner_sid, powner_sid, powner_sid_size);
+		if (powner_sid) {
+			pntsd->osidoffset = cpu_to_le32(pntsd_size);
+			memcpy((char *)pntsd + pntsd_size, powner_sid,
+			       powner_sid_size);
 			pntsd_size += powner_sid_size;
 		}
 
-		if (pntsd->gsidoffset) {
-			struct smb_sid *group_sid = (struct smb_sid *)((char *)pntsd +
-					le32_to_cpu(pntsd->gsidoffset));
-			memcpy(group_sid, pgroup_sid, pgroup_sid_size);
+		if (pgroup_sid) {
+			pntsd->gsidoffset = cpu_to_le32(pntsd_size);
+			memcpy((char *)pntsd + pntsd_size, pgroup_sid,
+			       pgroup_sid_size);
 			pntsd_size += pgroup_sid_size;
 		}
 
-		if (pntsd->dacloffset) {
+		if (parent_pntsd->dacloffset) {
 			struct smb_ace *pace;
 
-			pdacl = (struct smb_acl *)((char *)pntsd + le32_to_cpu(pntsd->dacloffset));
+			pntsd->dacloffset = cpu_to_le32(pntsd_size);
+			pdacl = (struct smb_acl *)((char *)pntsd + pntsd_size);
 			pdacl->revision = cpu_to_le16(2);
 			pdacl->size = cpu_to_le16(sizeof(struct smb_acl) + nt_size);
 			pdacl->num_aces = cpu_to_le16(ace_cnt);
@@ -1485,22 +1465,6 @@ static bool smb_sid_in_group(const struct smb_sid *sid)
 	return in_group_p(make_kgid(&init_user_ns, gid));
 }
 
-/* Whether two SIDs are the same SID */
-static bool smb_sid_equal(const struct smb_sid *a, const struct smb_sid *b)
-{
-	return a->num_subauth == b->num_subauth && !compare_sids(a, b);
-}
-
-/*
- * compare_sids() compares only the sub-authorities both SIDs have, so it
- * also matches a shorter or longer SID, such as S-1-3 or S-1-3-4-777
- */
-static bool smb_sid_is_owner_rights(const struct smb_sid *sid)
-{
-	return sid->num_subauth == sid_owner_rights.num_subauth &&
-	       !compare_sids(sid, &sid_owner_rights);
-}
-
 static unsigned int smb_parent_derived_rights(struct ksmbd_conn *conn,
 					      const struct path *path, int uid,
 					      bool authenticated,
@@ -1526,7 +1490,7 @@ int smb_check_perm_dacl(struct ksmbd_conn *conn, const struct path *path,
 	unsigned int grp_allowed = 0, grp_denied = 0, bits;
 	struct smb_ace *others_ace = NULL;
 	bool or_ace = false, obj_deny = false, au_ace = false, member, counted;
-	bool grp_ace = false;
+	bool grp_ace = false, effective_ace = false;
 	struct posix_acl_entry *pa_entry;
 	unsigned int sid_type = SIDOWNER;
 	unsigned short ace_size;
@@ -1618,12 +1582,15 @@ int smb_check_perm_dacl(struct ksmbd_conn *conn, const struct path *path,
 			      sizeof(__le32) * ace->sid.num_subauth)
 			break;
 
-		if ((ace->type == ACCESS_DENIED_OBJECT_ACE_TYPE ||
-		     ace->type == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) &&
-		    !(ace->flags & INHERIT_ONLY_ACE))
+		if (ace->flags & INHERIT_ONLY_ACE)
+			goto next_ace;
+		effective_ace = true;
+
+		if (ace->type == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+		    ace->type == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE)
 			obj_deny = true;
 
-		if (!compare_sids(&sid_owner_rights, &ace->sid)) {
+		if (smb_sid_equal(&sid_owner_rights, &ace->sid)) {
 			owner_rights = true;
 			if (!is_owner)
 				goto next_ace;
@@ -1632,22 +1599,14 @@ int smb_check_perm_dacl(struct ksmbd_conn *conn, const struct path *path,
 		member = smb_sid_in_group(&ace->sid);
 		/* The grp_ masks count groups and OWNER RIGHTS only */
 		counted = member ||
-			  (is_owner && smb_sid_is_owner_rights(&ace->sid));
-		if (ace->flags & INHERIT_ONLY_ACE ||
-		    (compare_sids(&sid, &ace->sid) &&
-		     compare_sids(&sid_unix_NFS_mode, &ace->sid) &&
-		     compare_sids(&sid_everyone, &ace->sid) &&
-		     (!authusers ||
-		      compare_sids(&sid_authusers, &ace->sid)) &&
-		     compare_sids(&sid_owner_rights, &ace->sid) &&
-		     !member))
-			goto next_ace;
-		/* Other requests count only SIDs that match exactly */
-		if (!open_max && !member &&
-		    !smb_sid_equal(&sid, &ace->sid) &&
+			  (is_owner && smb_sid_equal(&sid_owner_rights, &ace->sid));
+		if (!smb_sid_equal(&sid, &ace->sid) &&
+		    !(open_max && ace->sid.num_subauth >= 3 &&
+		      !compare_sids(&sid_unix_NFS_mode, &ace->sid)) &&
 		    !smb_sid_equal(&sid_everyone, &ace->sid) &&
 		    !(authusers && smb_sid_equal(&sid_authusers, &ace->sid)) &&
-		    !smb_sid_is_owner_rights(&ace->sid))
+		    !smb_sid_equal(&sid_owner_rights, &ace->sid) &&
+		    !member)
 			goto next_ace;
 
 		bits = le32_to_cpu(ace->access_req);
@@ -1721,21 +1680,24 @@ next_ace:
 			      sizeof(__le32) * ace->sid.num_subauth)
 			break;
 
-		if (!compare_sids(&sid, &ace->sid) ||
-		    !compare_sids(&sid_unix_NFS_mode, &ace->sid)) {
+		if (ace->flags & INHERIT_ONLY_ACE)
+			goto next_ace2;
+
+		if (smb_sid_equal(&sid, &ace->sid) ||
+		    (ace->sid.num_subauth >= 3 &&
+		     !compare_sids(&sid_unix_NFS_mode, &ace->sid))) {
 			found = 1;
 			break;
 		}
-		if (!compare_sids(&sid_owner_rights, &ace->sid) &&
-		    !(ace->flags & INHERIT_ONLY_ACE))
+		if (smb_sid_equal(&sid_owner_rights, &ace->sid))
 			or_ace = true;
-		if (!compare_sids(&sid_everyone, &ace->sid) ||
-		    (authusers &&
-		     !compare_sids(&sid_authusers, &ace->sid)))
+		if (smb_sid_equal(&sid_everyone, &ace->sid) ||
+		    (authusers && smb_sid_equal(&sid_authusers, &ace->sid)))
 			others_ace = ace;
-		if (!compare_sids(&sid_authusers, &ace->sid))
+		if (smb_sid_equal(&sid_authusers, &ace->sid))
 			au_ace = true;
 
+next_ace2:
 		ace = (struct smb_ace *)((char *)ace + le16_to_cpu(ace->size));
 	}
 
@@ -1748,8 +1710,9 @@ next_ace:
 		 * OWNER RIGHTS decide before the POSIX ACL, unless the DACL has
 		 * an object deny ACE, which ksmbd does not parse.
 		 */
-		if (!IS_ERR_OR_NULL(posix_acls) && !found && !others_ace &&
-		    !au_ace && !(strict && maximal && grp_ace && !obj_deny)) {
+		if (!IS_ERR_OR_NULL(posix_acls) && effective_ace && !found &&
+		    !others_ace && !au_ace &&
+		    !(strict && maximal && grp_ace && !obj_deny)) {
 			unsigned int id = -1;
 
 			pa_entry = posix_acls->a_entries;
@@ -1839,12 +1802,14 @@ next_ace:
 	}
 
 check_access_bits:
-	if (strict) {
+	if (is_owner && !owner_rights)
+		access_bits |= READ_CONTROL | WRITE_DAC;
+	if (strict)
 		access_bits &= granted;
-	} else {
-		access_bits |= FILE_READ_ATTRIBUTES | READ_CONTROL |
-			WRITE_DAC | DELETE;
-	}
+	else
+		access_bits |= smb_parent_derived_rights(conn, path, uid,
+							 authenticated,
+							 granted & ~access_bits);
 
 	if (granted & ~access_bits) {
 		ksmbd_debug(SMB, "Access denied with winACL, requested : %x, allowed : %x\n",
@@ -1945,7 +1910,7 @@ int set_info_sec(struct ksmbd_conn *conn, struct ksmbd_tree_connect *tcon,
 
 	ksmbd_vfs_remove_acl_xattrs(idmap, path);
 	/* Update posix acls */
-	if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && fattr.cf_dacls) {
+	if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && fattr.cf_acls) {
 		rc = set_posix_acl(idmap, path->dentry,
 				   ACL_TYPE_ACCESS, fattr.cf_acls);
 		if (rc < 0)
