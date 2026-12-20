@@ -181,6 +181,23 @@ andx_again:
 	return SERVER_HANDLER_CONTINUE;
 }
 
+static void ksmbd_sign_rsp(struct ksmbd_work *work, struct ksmbd_conn *conn,
+			   u16 command)
+{
+	if (work->send_no_response || !work->sess || !conn->ops->set_sign_rsp)
+		return;
+
+	if (work->sess->sign || smb3_11_final_sess_setup_resp(work) ||
+	    (conn->ops->is_sign_req && conn->ops->is_sign_req(work, command))) {
+		if (command == SMB2_SESSION_SETUP_HE &&
+		    work->sess->dialect >= SMB30_PROT_ID &&
+		    conn->dialect < SMB30_PROT_ID)
+			smb3_set_sign_rsp(work);
+		else
+			conn->ops->set_sign_rsp(work);
+	}
+}
+
 static void __handle_ksmbd_work(struct ksmbd_work *work,
 				struct ksmbd_conn *conn)
 {
@@ -249,6 +266,8 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 	}
 
 	do {
+		command = conn->ops->get_cmd_val(work);
+
 		if (conn->ops->check_user_session) {
 			rc = conn->ops->check_user_session(work);
 			if (rc < 0) {
@@ -261,16 +280,9 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				else
 					conn->ops->set_rsp_status(work,
 						STATUS_USER_SESSION_DELETED);
-				if (conn->ops->is_sign_req(work, conn->ops->get_cmd_val(work))) {
-					struct smb2_hdr *rsp_hdr;
-
-					rsp_hdr = ksmbd_resp_buf_curr(work);
-					if (rc == -EKEYEXPIRED && work->sess &&
-					    conn->ops->set_sign_rsp)
-						conn->ops->set_sign_rsp(work);
-					else
-						rsp_hdr->Flags |= SMB2_FLAGS_SIGNED;
-				}
+				work->curr_smb2_rsp_hdr_off =
+					work->next_smb2_rsp_hdr_off;
+				ksmbd_sign_rsp(work, conn, command);
 				goto send;
 			} else if (rc > 0) {
 				rc = conn->ops->get_ksmbd_tcon(work);
@@ -281,6 +293,9 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 					else
 						conn->ops->set_rsp_status(work,
 							STATUS_NETWORK_NAME_DELETED);
+					work->curr_smb2_rsp_hdr_off =
+						work->next_smb2_rsp_hdr_off;
+					ksmbd_sign_rsp(work, conn, command);
 					goto send;
 				}
 
@@ -290,6 +305,9 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				    !work->encrypted) {
 					conn->ops->set_rsp_status(work,
 								  STATUS_ACCESS_DENIED);
+					work->curr_smb2_rsp_hdr_off =
+						work->next_smb2_rsp_hdr_off;
+					ksmbd_sign_rsp(work, conn, command);
 					goto send;
 				}
 			}
@@ -298,6 +316,9 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 		rc = __process_request(work, conn, &command);
 		if (rc == SERVER_HANDLER_ABORT) {
 			smb2_complete_request_open(work);
+			work->curr_smb2_rsp_hdr_off =
+				work->next_smb2_rsp_hdr_off;
+			ksmbd_sign_rsp(work, conn, command);
 			break;
 		}
 
@@ -313,6 +334,9 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				conn->ops->set_rsp_status(work,
 					STATUS_INVALID_PARAMETER);
 				smb2_complete_request_open(work);
+				work->curr_smb2_rsp_hdr_off =
+					work->next_smb2_rsp_hdr_off;
+				ksmbd_sign_rsp(work, conn, command);
 				goto send;
 			}
 		}
@@ -320,17 +344,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 		smb2_complete_request_open(work);
 
 		is_chained = is_chained_smb2_message(work);
-
-		if (work->sess &&
-		    (work->sess->sign || smb3_11_final_sess_setup_resp(work) ||
-		     conn->ops->is_sign_req(work, command))) {
-			if (command == SMB2_SESSION_SETUP_HE &&
-			    work->sess->dialect >= SMB30_PROT_ID &&
-			    conn->dialect < SMB30_PROT_ID)
-				smb3_set_sign_rsp(work);
-			else
-				conn->ops->set_sign_rsp(work);
-		}
+		ksmbd_sign_rsp(work, conn, command);
 	} while (is_chained == true);
 
 send:
