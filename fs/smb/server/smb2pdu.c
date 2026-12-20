@@ -152,6 +152,8 @@ int smb2_get_ksmbd_tcon(struct ksmbd_work *work)
 {
 	struct smb2_hdr *req_hdr = ksmbd_req_buf_next(work);
 	unsigned int cmd = le16_to_cpu(req_hdr->Command);
+	bool is_related = work->next_smb2_rcv_hdr_off &&
+			  (req_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS);
 	unsigned int tree_id;
 
 	if (cmd == SMB2_TREE_CONNECT_HE ||
@@ -169,22 +171,22 @@ int smb2_get_ksmbd_tcon(struct ksmbd_work *work)
 	tree_id = le32_to_cpu(req_hdr->Id.SyncId.TreeId);
 
 	/*
-	 * If request is not the first in Compound request,
-	 * Just validate tree id in header with work->tcon->id.
+	 * Per [MS-SMB2] 3.3.5.2.7.2, related compound operations inherit the
+	 * TreeId from the previous operation and ignore the header TreeId.
 	 */
-	if (work->next_smb2_rcv_hdr_off) {
+	if (is_related) {
 		if (!work->tcon) {
-			pr_err("The first operation in the compound does not have tcon\n");
+			pr_err("The previous operation in the compound does not have tcon\n");
 			return -EINVAL;
 		}
 		if (work->tcon->t_state != TREE_CONNECTED)
 			return -ENOENT;
-		if (tree_id != UINT_MAX && work->tcon->id != tree_id) {
-			pr_err("tree id(%u) is different with id(%u) in first operation\n",
-					tree_id, work->tcon->id);
-			return -EINVAL;
-		}
 		return 1;
+	}
+
+	if (work->tcon) {
+		ksmbd_tree_connect_put(work->tcon);
+		work->tcon = NULL;
 	}
 
 	work->tcon = ksmbd_tree_conn_lookup(work->sess, tree_id);
@@ -660,8 +662,9 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 	/*
 	 * Message is response. We don't grant oplock yet.
 	 */
-	rsp_hdr->Flags = (SMB2_FLAGS_SERVER_TO_REDIR |
-				SMB2_FLAGS_RELATED_OPERATIONS);
+	rsp_hdr->Flags = SMB2_FLAGS_SERVER_TO_REDIR;
+	if (rcv_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS)
+		rsp_hdr->Flags |= SMB2_FLAGS_RELATED_OPERATIONS;
 	if (rcv_hdr->Flags & SMB2_FLAGS_REPLAY_OPERATION)
 		rsp_hdr->Flags |= SMB2_FLAGS_REPLAY_OPERATION;
 	rsp_hdr->NextCommand = 0;
@@ -1068,7 +1071,24 @@ int smb2_check_user_session(struct ksmbd_work *work)
 	struct smb2_hdr *req_hdr = ksmbd_req_buf_next(work);
 	struct ksmbd_conn *conn = work->conn;
 	unsigned int cmd = le16_to_cpu(req_hdr->Command);
+	bool is_related = work->next_smb2_rcv_hdr_off &&
+			  (req_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS);
 	unsigned long long sess_id;
+
+	/*
+	 * Unrelated chained commands do not inherit session or tree state
+	 * from the preceding command ([MS-SMB2] 3.3.5.2.7.1).
+	 */
+	if (work->next_smb2_rcv_hdr_off && !is_related) {
+		if (work->tcon) {
+			ksmbd_tree_connect_put(work->tcon);
+			work->tcon = NULL;
+		}
+		if (work->sess) {
+			ksmbd_user_session_put(work->sess);
+			work->sess = NULL;
+		}
+	}
 
 	/*
 	 * SMB2_NEGOTIATE and SMB2_SESSION_SETUP do not require a session id.
@@ -1086,7 +1106,7 @@ int smb2_check_user_session(struct ksmbd_work *work)
 		 * LOGOFF. Attach an existing session only to authenticate a signed
 		 * ECHO and sign its response; a stale SessionId is not an error.
 		 */
-		if (!work->next_smb2_rcv_hdr_off && sess_id)
+		if (!is_related && sess_id)
 			work->sess = ksmbd_session_lookup_all_states(conn, sess_id);
 		if (work->sess) {
 			if (!smb2_session_kerberos_expired(work->sess) &&
@@ -1102,17 +1122,12 @@ int smb2_check_user_session(struct ksmbd_work *work)
 		return -EIO;
 
 	/*
-	 * If request is not the first in Compound request,
-	 * Just validate session id in header with work->sess->id.
+	 * Per [MS-SMB2] 3.3.5.2.7.2, related compound operations inherit the
+	 * SessionId from the previous operation and ignore the header SessionId.
 	 */
-	if (work->next_smb2_rcv_hdr_off) {
+	if (is_related) {
 		if (!work->sess) {
-			pr_err("The first operation in the compound does not have sess\n");
-			return -EINVAL;
-		}
-		if (sess_id != ULLONG_MAX && work->sess->id != sess_id) {
-			pr_err("session id(%llu) is different with the first operation(%lld)\n",
-					sess_id, work->sess->id);
+			pr_err("The previous operation in the compound does not have sess\n");
 			return -EINVAL;
 		}
 		smb2_session_kerberos_expired(work->sess);
@@ -3086,6 +3101,12 @@ out_err1:
 	switch (status.ret) {
 	case KSMBD_TREE_CONN_STATUS_OK:
 		rsp->hdr.Status = STATUS_SUCCESS;
+		if (req->hdr.NextCommand) {
+			if (work->tcon)
+				ksmbd_tree_connect_put(work->tcon);
+			work->tcon = tree_conn;
+			tree_conn = NULL;
+		}
 		rc = 0;
 		break;
 	case -ESTALE:
@@ -12959,7 +12980,7 @@ out:
  */
 bool smb2_is_sign_req(struct ksmbd_work *work, unsigned int command)
 {
-	struct smb2_hdr *rcv_hdr2 = smb_get_msg(work->request_buf);
+	struct smb2_hdr *rcv_hdr2 = ksmbd_req_buf_next(work);
 
 	if ((rcv_hdr2->Flags & SMB2_FLAGS_SIGNED) &&
 	    command != SMB2_NEGOTIATE_HE)
@@ -13371,13 +13392,10 @@ bool smb3_11_final_sess_setup_resp(struct ksmbd_work *work)
 {
 	struct ksmbd_conn *conn = work->conn;
 	struct ksmbd_session *sess = work->sess;
-	struct smb2_hdr *rsp = smb_get_msg(work->response_buf);
+	struct smb2_hdr *rsp = ksmbd_resp_buf_curr(work);
 
 	if (conn->dialect < SMB30_PROT_ID)
 		return false;
-
-	if (work->next_smb2_rcv_hdr_off)
-		rsp = ksmbd_resp_buf_next(work);
 
 	if (le16_to_cpu(rsp->Command) == SMB2_SESSION_SETUP_HE &&
 	    sess->user && !user_guest(sess->user) &&

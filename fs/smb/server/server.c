@@ -182,13 +182,13 @@ andx_again:
 }
 
 static void ksmbd_sign_rsp(struct ksmbd_work *work, struct ksmbd_conn *conn,
-			   u16 command)
+			   u16 command, bool sign_req)
 {
 	if (work->send_no_response || !work->sess || !conn->ops->set_sign_rsp)
 		return;
 
 	if (work->sess->sign || smb3_11_final_sess_setup_resp(work) ||
-	    (conn->ops->is_sign_req && conn->ops->is_sign_req(work, command))) {
+	    sign_req) {
 		if (command == SMB2_SESSION_SETUP_HE &&
 		    work->sess->dialect >= SMB30_PROT_ID &&
 		    conn->dialect < SMB30_PROT_ID)
@@ -201,6 +201,7 @@ static void ksmbd_sign_rsp(struct ksmbd_work *work, struct ksmbd_conn *conn,
 static void __handle_ksmbd_work(struct ksmbd_work *work,
 				struct ksmbd_conn *conn)
 {
+	struct ksmbd_session *tr_sess = NULL;
 	u16 command = 0;
 	int rc;
 	bool is_chained = false;
@@ -252,11 +253,20 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 			return;
 		}
 
+		tr_sess = ksmbd_session_lookup_all_states(conn, tr_sess_id);
+		if (!tr_sess) {
+			ksmbd_conn_abort(conn);
+			return;
+		}
+
 		ksmbd_conn_enqueue_request(work);
 	}
 
-	if (conn->ops->allocate_rsp_buf(work))
+	if (conn->ops->allocate_rsp_buf(work)) {
+		if (tr_sess)
+			ksmbd_user_session_put(tr_sess);
 		return;
+	}
 
 	rc = conn->ops->init_rsp_hdr(work);
 	if (rc) {
@@ -266,7 +276,11 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 	}
 
 	do {
+		bool sign_req;
+
 		command = conn->ops->get_cmd_val(work);
+		sign_req = conn->ops->is_sign_req &&
+			   conn->ops->is_sign_req(work, command);
 
 		if (conn->ops->check_user_session) {
 			rc = conn->ops->check_user_session(work);
@@ -282,7 +296,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 						STATUS_USER_SESSION_DELETED);
 				work->curr_smb2_rsp_hdr_off =
 					work->next_smb2_rsp_hdr_off;
-				ksmbd_sign_rsp(work, conn, command);
+				ksmbd_sign_rsp(work, conn, command, sign_req);
 				goto send;
 			} else if (rc > 0) {
 				rc = conn->ops->get_ksmbd_tcon(work);
@@ -295,7 +309,8 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 							STATUS_NETWORK_NAME_DELETED);
 					work->curr_smb2_rsp_hdr_off =
 						work->next_smb2_rsp_hdr_off;
-					ksmbd_sign_rsp(work, conn, command);
+					ksmbd_sign_rsp(work, conn, command,
+						       sign_req);
 					goto send;
 				}
 
@@ -307,7 +322,8 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 								  STATUS_ACCESS_DENIED);
 					work->curr_smb2_rsp_hdr_off =
 						work->next_smb2_rsp_hdr_off;
-					ksmbd_sign_rsp(work, conn, command);
+					ksmbd_sign_rsp(work, conn, command,
+						       sign_req);
 					goto send;
 				}
 			}
@@ -318,7 +334,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 			smb2_complete_request_open(work);
 			work->curr_smb2_rsp_hdr_off =
 				work->next_smb2_rsp_hdr_off;
-			ksmbd_sign_rsp(work, conn, command);
+			ksmbd_sign_rsp(work, conn, command, sign_req);
 			break;
 		}
 
@@ -336,7 +352,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				smb2_complete_request_open(work);
 				work->curr_smb2_rsp_hdr_off =
 					work->next_smb2_rsp_hdr_off;
-				ksmbd_sign_rsp(work, conn, command);
+				ksmbd_sign_rsp(work, conn, command, sign_req);
 				goto send;
 			}
 		}
@@ -344,7 +360,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 		smb2_complete_request_open(work);
 
 		is_chained = is_chained_smb2_message(work);
-		ksmbd_sign_rsp(work, conn, command);
+		ksmbd_sign_rsp(work, conn, command, sign_req);
 	} while (is_chained == true);
 
 send:
@@ -363,8 +379,10 @@ send:
 		spin_unlock(&conn->credits_lock);
 	}
 
-	if (work->tcon)
+	if (work->tcon) {
 		ksmbd_tree_connect_put(work->tcon);
+		work->tcon = NULL;
+	}
 	smb3_preauth_hash_rsp(work);
 	/*
 	 * Preauthentication hashes cover the original SMB2 response. Apply the
@@ -375,14 +393,30 @@ send:
 		if (rc < 0)
 			ksmbd_debug(CONN, "Failed to compress response: %d\n", rc);
 	}
-	if (work->sess && work->sess->enc && work->encrypted &&
-	    conn->ops->encrypt_resp) {
-		rc = conn->ops->encrypt_resp(work);
-		if (rc < 0)
-			conn->ops->set_rsp_status(work, STATUS_DATA_ERROR);
+	if (work->encrypted && !work->send_no_response) {
+		struct ksmbd_session *enc_sess = work->sess ?: tr_sess;
+
+		if (enc_sess && enc_sess->enc && conn->ops->encrypt_resp) {
+			struct ksmbd_session *saved_sess = work->sess;
+
+			work->sess = enc_sess;
+			rc = conn->ops->encrypt_resp(work);
+			work->sess = saved_sess;
+			if (rc < 0) {
+				ksmbd_conn_abort(conn);
+				work->send_no_response = 1;
+			}
+		} else {
+			ksmbd_conn_abort(conn);
+			work->send_no_response = 1;
+		}
 	}
-	if (work->sess)
+	if (work->sess) {
 		ksmbd_user_session_put(work->sess);
+		work->sess = NULL;
+	}
+	if (tr_sess)
+		ksmbd_user_session_put(tr_sess);
 
 	ksmbd_conn_write(work);
 }
