@@ -8382,8 +8382,21 @@ static int smb2_get_info_filesystem(struct ksmbd_work *work,
 			FILE_PERSISTENT_ACLS |
 			FILE_UNICODE_ON_DISK |
 			FILE_FILE_COMPRESSION |
-			FILE_SUPPORTS_SPARSE_FILES |
-			FILE_SUPPORTS_BLOCK_REFCOUNTING;
+			FILE_SUPPORTS_SPARSE_FILES;
+
+		id = req->VolatileFileId;
+		pid = req->PersistentFileId;
+		if (work->next_smb2_rcv_hdr_off &&
+		    is_compound_file_id(id, pid)) {
+			id = work->compound_fid;
+			pid = work->compound_pfid;
+		}
+		fp = ksmbd_lookup_fd_slow(work, id, pid);
+		if (fp) {
+			if (fp->filp->f_op->remap_file_range)
+				attrs |= FILE_SUPPORTS_BLOCK_REFCOUNTING;
+			ksmbd_fd_put(work, fp);
+		}
 
 		err = vfs_fileattr_get(path.dentry, &fa);
 		/*
