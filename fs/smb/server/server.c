@@ -118,14 +118,6 @@ static int __process_request(struct ksmbd_work *work, struct ksmbd_conn *conn,
 	bool signed_req;
 	int ret;
 
-	if (check_conn_state(work))
-		return SERVER_HANDLER_CONTINUE;
-
-	if (ksmbd_verify_smb_message(work)) {
-		conn->ops->set_rsp_status(work, STATUS_INVALID_PARAMETER);
-		return SERVER_HANDLER_ABORT;
-	}
-
 	command = conn->ops->get_cmd_val(work);
 	*cmd = command;
 
@@ -277,10 +269,36 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 
 	do {
 		bool sign_req;
+		bool msg_verified = false;
 
 		command = conn->ops->get_cmd_val(work);
 		sign_req = conn->ops->is_sign_req &&
 			   conn->ops->is_sign_req(work, command);
+
+		if (check_conn_state(work))
+			goto next_cmd;
+
+		if (ksmbd_verify_smb_message(work)) {
+			conn->ops->set_rsp_status(work,
+						  STATUS_INVALID_PARAMETER);
+			if (ksmbd_conn_exiting(conn)) {
+				smb2_complete_request_open(work);
+				if (work->credits_granted) {
+					struct smb2_hdr *rsp_hdr =
+						ksmbd_resp_buf_next(work);
+
+					rsp_hdr->CreditRequest =
+						cpu_to_le16(work->credits_granted);
+					work->credits_granted = 0;
+				}
+				work->curr_smb2_rsp_hdr_off =
+					work->next_smb2_rsp_hdr_off;
+				ksmbd_sign_rsp(work, conn, command, sign_req);
+				goto send;
+			}
+			goto next_cmd;
+		}
+		msg_verified = true;
 
 		if (conn->ops->check_user_session) {
 			rc = conn->ops->check_user_session(work);
@@ -294,10 +312,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				else
 					conn->ops->set_rsp_status(work,
 						STATUS_USER_SESSION_DELETED);
-				work->curr_smb2_rsp_hdr_off =
-					work->next_smb2_rsp_hdr_off;
-				ksmbd_sign_rsp(work, conn, command, sign_req);
-				goto send;
+				goto next_cmd;
 			} else if (rc > 0) {
 				rc = conn->ops->get_ksmbd_tcon(work);
 				if (rc < 0) {
@@ -307,11 +322,7 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 					else
 						conn->ops->set_rsp_status(work,
 							STATUS_NETWORK_NAME_DELETED);
-					work->curr_smb2_rsp_hdr_off =
-						work->next_smb2_rsp_hdr_off;
-					ksmbd_sign_rsp(work, conn, command,
-						       sign_req);
-					goto send;
+					goto next_cmd;
 				}
 
 				if (work->tcon &&
@@ -320,40 +331,40 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				    !work->encrypted) {
 					conn->ops->set_rsp_status(work,
 								  STATUS_ACCESS_DENIED);
-					work->curr_smb2_rsp_hdr_off =
-						work->next_smb2_rsp_hdr_off;
-					ksmbd_sign_rsp(work, conn, command,
-						       sign_req);
-					goto send;
+					goto next_cmd;
 				}
 			}
 		}
 
 		rc = __process_request(work, conn, &command);
-		if (rc == SERVER_HANDLER_ABORT) {
+		if (rc == SERVER_HANDLER_ABORT && work->send_no_response) {
 			smb2_complete_request_open(work);
-			work->curr_smb2_rsp_hdr_off =
-				work->next_smb2_rsp_hdr_off;
-			ksmbd_sign_rsp(work, conn, command, sign_req);
 			break;
 		}
 
+next_cmd:
 		/*
 		 * Call smb2_set_rsp_credits() function to set number of credits
 		 * granted in hdr of smb2 response.
 		 */
 		if (conn->ops->set_rsp_credits) {
-			spin_lock(&conn->credits_lock);
-			rc = conn->ops->set_rsp_credits(work);
-			spin_unlock(&conn->credits_lock);
-			if (rc < 0) {
-				conn->ops->set_rsp_status(work,
-					STATUS_INVALID_PARAMETER);
-				smb2_complete_request_open(work);
-				work->curr_smb2_rsp_hdr_off =
-					work->next_smb2_rsp_hdr_off;
-				ksmbd_sign_rsp(work, conn, command, sign_req);
-				goto send;
+			if (msg_verified) {
+				spin_lock(&conn->credits_lock);
+				rc = conn->ops->set_rsp_credits(work);
+				if (rc < 0 && work->credit_charge) {
+					conn->outstanding_credits -=
+						work->credit_charge;
+					work->credit_charge = 0;
+				}
+				spin_unlock(&conn->credits_lock);
+				if (rc < 0)
+					conn->ops->set_rsp_status(work,
+						STATUS_INVALID_PARAMETER);
+			} else if (work->credit_charge) {
+				spin_lock(&conn->credits_lock);
+				conn->outstanding_credits -= work->credit_charge;
+				work->credit_charge = 0;
+				spin_unlock(&conn->credits_lock);
 			}
 		}
 

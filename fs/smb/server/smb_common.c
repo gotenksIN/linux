@@ -166,7 +166,6 @@ int ksmbd_verify_smb_message(struct ksmbd_work *work)
 	    hdr->Command == SMB_COM_NEGOTIATE) {
 		struct ksmbd_conn *conn = work->conn;
 
-		conn->outstanding_credits++;
 		/*
 		 * A legacy SMB1 multi-protocol negotiate occupies sequence
 		 * number 0 but does not pass through
@@ -175,6 +174,8 @@ int ksmbd_verify_smb_message(struct ksmbd_work *work)
 		 * window can advance instead of staying pinned at 0.
 		 */
 		spin_lock(&conn->credits_lock);
+		conn->outstanding_credits++;
+		work->credit_charge = 1;
 		if (conn->seq_low == 0) {
 			__clear_bit(0, conn->seq_bitmap);
 			conn->seq_low = 1;

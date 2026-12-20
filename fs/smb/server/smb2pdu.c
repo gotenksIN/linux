@@ -411,7 +411,7 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 	}
 
 	conn->total_credits -= credit_charge;
-	conn->outstanding_credits -= credit_charge;
+	conn->outstanding_credits -= work->credit_charge;
 	work->credit_charge = 0;
 	credits_requested = max_t(unsigned short,
 				  le16_to_cpu(req_hdr->CreditRequest), 1);
@@ -449,6 +449,7 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 	if (!req_hdr->NextCommand) {
 		/* Update CreditRequest in last request */
 		hdr->CreditRequest = cpu_to_le16(work->credits_granted);
+		work->credits_granted = 0;
 	}
 	ksmbd_debug(SMB,
 		    "credits: requested[%d] granted[%d] total_granted[%d]\n",
@@ -457,8 +458,8 @@ int smb2_set_rsp_credits(struct ksmbd_work *work)
 	return 0;
 }
 
-static bool smb2_get_file_ids(struct smb2_hdr *hdr, u64 *volatile_id,
-			      u64 *persistent_id)
+static bool smb2_get_file_ids(struct smb2_hdr *hdr, unsigned int req_len,
+			      u64 *volatile_id, u64 *persistent_id)
 {
 	unsigned int offset;
 
@@ -481,6 +482,9 @@ static bool smb2_get_file_ids(struct smb2_hdr *hdr, u64 *volatile_id,
 	case SMB2_IOCTL: {
 		struct smb2_ioctl_req *req = (struct smb2_ioctl_req *)hdr;
 
+		if (req_len < offsetof(struct smb2_ioctl_req, CtlCode) +
+			      sizeof(req->CtlCode))
+			return false;
 		switch (le32_to_cpu(req->CtlCode)) {
 		case FSCTL_DFS_GET_REFERRALS:
 		case FSCTL_DFS_GET_REFERRALS_EX:
@@ -505,6 +509,9 @@ static bool smb2_get_file_ids(struct smb2_hdr *hdr, u64 *volatile_id,
 		offset = offsetof(struct smb2_set_info_req, PersistentFileId);
 		break;
 	case SMB2_OPLOCK_BREAK:
+		if (req_len < offsetof(struct smb2_oplock_break, StructureSize) +
+			      sizeof(__le16))
+			return false;
 		if (((struct smb2_oplock_break *)hdr)->StructureSize !=
 		    cpu_to_le16(OP_BREAK_STRUCT_SIZE_20))
 			return false;
@@ -513,6 +520,9 @@ static bool smb2_get_file_ids(struct smb2_hdr *hdr, u64 *volatile_id,
 	default:
 		return false;
 	}
+
+	if (offset + sizeof(*persistent_id) + sizeof(*volatile_id) > req_len)
+		return false;
 
 	/* FileId contains consecutive persistent and volatile opaque values. */
 	memcpy(persistent_id, (char *)hdr + offset, sizeof(*persistent_id));
@@ -534,7 +544,11 @@ bool smb2_check_compound_fid(struct ksmbd_work *work)
 
 	if (!work->compound_fid_missing &&
 	    !work->compound_fid_present &&
-	    smb2_get_file_ids(req, &volatile_id, &persistent_id))
+	    smb2_get_file_ids(req,
+			      req->NextCommand ? le32_to_cpu(req->NextCommand) :
+			      get_rfc1002_len(work->request_buf) -
+			      work->next_smb2_rcv_hdr_off,
+			      &volatile_id, &persistent_id))
 		work->compound_fid_missing = true;
 
 	if (!work->compound_fid_missing)
@@ -561,7 +575,8 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 	u64 volatile_id = KSMBD_NO_FID, persistent_id = KSMBD_NO_FID;
 	bool req_has_fid;
 
-	req_has_fid = smb2_get_file_ids(req, &volatile_id, &persistent_id);
+	req_has_fid = smb2_get_file_ids(req, le32_to_cpu(req->NextCommand),
+					&volatile_id, &persistent_id);
 	/* A failed CREATE is handled through compound_status instead. */
 	work->compound_fid_present = req_has_fid || req->Command == SMB2_CREATE;
 	if (!work->compound_fid_present) {
@@ -713,7 +728,8 @@ bool is_chained_smb2_message(struct ksmbd_work *work)
 		size_t next_rsp_sz = MAX_CIFS_SMALL_BUFFER_SIZE;
 		struct smb2_hdr *next_hdr;
 
-		if ((u64)work->next_smb2_rcv_hdr_off + next_cmd +
+		if ((next_cmd & 7) ||
+		    (u64)work->next_smb2_rcv_hdr_off + next_cmd +
 			__SMB2_HEADER_STRUCTURE_SIZE >
 		    get_rfc1002_len(work->request_buf)) {
 			pr_err("next command(%u) offset exceeds smb msg size\n",
@@ -744,6 +760,12 @@ bool is_chained_smb2_message(struct ksmbd_work *work)
 	}
 
 last_rsp:
+	if (work->credits_granted) {
+		struct smb2_hdr *rsp_hdr = ksmbd_resp_buf_next(work);
+
+		rsp_hdr->CreditRequest = cpu_to_le16(work->credits_granted);
+		work->credits_granted = 0;
+	}
 	if (work->next_smb2_rcv_hdr_off) {
 		/*
 		 * This is the last response of a compound, also when the
