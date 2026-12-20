@@ -12746,16 +12746,21 @@ int smb2_ioctl(struct ksmbd_work *work)
 		dst_off = le64_to_cpu(dup_ext->TargetFileOffset);
 		length = le64_to_cpu(dup_ext->ByteCount);
 		if (src_off < 0 || dst_off < 0 || length < 0 ||
-		    src_off + length < src_off || dst_off + length < dst_off) {
+		    src_off > LLONG_MAX - length ||
+		    dst_off > LLONG_MAX - length) {
 			ret = -EINVAL;
 			goto dup_ext_out;
 		}
+		if (!length)
+			goto dup_ext_out;
 		if (src_off + length > i_size_read(file_inode(fp_in->filp))) {
 			ret = -EOPNOTSUPP;
 			goto dup_ext_out;
 		}
-		if (dst_off + length > i_size_read(file_inode(fp_out->filp)))
+		if (dst_off + length > i_size_read(file_inode(fp_out->filp))) {
+			ret = -EINVAL;
 			goto dup_ext_out;
+		}
 		if ((fp_in->f_ci->m_fattr & FILE_ATTRIBUTE_SPARSE_FILE_LE) &&
 		    !(fp_out->f_ci->m_fattr & FILE_ATTRIBUTE_SPARSE_FILE_LE)) {
 			ret = -EOPNOTSUPP;
