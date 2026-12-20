@@ -5039,22 +5039,12 @@ resolve_path:
 		if (req->CreateOptions & FILE_DELETE_ON_CLOSE_LE) {
 			struct xattr_dos_attrib da;
 
-			/*
-			 * If file exists with under flags, return access
-			 * denied error.
-			 */
-			if (req->CreateDisposition == FILE_OVERWRITE_IF_LE ||
-			    req->CreateDisposition == FILE_OPEN_IF_LE) {
-				rc = -EACCES;
-				goto err_out;
-			}
-
 			if (!test_tree_conn_flag(tcon, KSMBD_TREE_CONN_FLAG_WRITABLE)) {
 				ksmbd_debug(SMB,
 					    "User does not have write permission\n");
-					rc = -EACCES;
-					goto err_out;
-				}
+				rc = -EACCES;
+				goto err_out;
+			}
 
 			if (test_share_config_flag(tcon->share_conf,
 						   KSMBD_SHARE_FLAG_STORE_DOS_ATTRS) &&
@@ -5143,7 +5133,7 @@ resolve_path:
 
 	daccess = smb_map_generic_desired_access(req->DesiredAccess);
 
-	if (file_present && !(req->CreateOptions & FILE_DELETE_ON_CLOSE_LE)) {
+	if (file_present) {
 		rc = smb_check_perm_dacl(conn, &path, &daccess,
 					 req->DesiredAccess,
 					 sess->user->uid,
@@ -5448,6 +5438,7 @@ resolve_path:
 			}
 		}
 		rc = 0;
+		maximal_access = 0;
 	}
 
 	if (stream_name) {
@@ -5499,9 +5490,6 @@ resolve_path:
 		goto err_out;
 	}
 
-	if (file_present || created)
-		path_put(&path);
-
 	if (need_truncate)
 		smb_break_all_oplock(work, fp);
 
@@ -5511,7 +5499,7 @@ resolve_path:
 	     !(conn->srv_cap & SMB2_GLOBAL_CAP_LEASING))) {
 		if (share_ret < 0 && !S_ISDIR(file_inode(fp->filp)->i_mode)) {
 			rc = share_ret;
-			goto err_out1;
+			goto err_out;
 		}
 	} else {
 		if ((created || need_truncate) && !lc)
@@ -5529,7 +5517,7 @@ resolve_path:
 				    name, req_op_level, lc->req_state);
 			rc = find_same_lease_key(conn, fp->f_ci, lc);
 			if (rc)
-				goto err_out1;
+				goto err_out;
 
 			/*
 			 * Compare parent lease using parent key. If there is no
@@ -5549,7 +5537,7 @@ resolve_path:
 				      lc, share_ret,
 				      smb3_hdr_replay(&req->hdr));
 		if (rc < 0)
-			goto err_out1;
+			goto err_out;
 	}
 
 	if (req->CreateOptions & FILE_DELETE_ON_CLOSE_LE) {
@@ -5560,7 +5548,7 @@ resolve_path:
 	if (need_truncate) {
 		rc = smb2_create_truncate(&fp->filp->f_path);
 		if (rc)
-			goto err_out1;
+			goto err_out;
 	}
 
 	if (req->CreateContextsOffset) {
@@ -5570,7 +5558,7 @@ resolve_path:
 					SMB2_CREATE_ALLOCATION_SIZE, 4);
 		if (IS_ERR(az_req)) {
 			rc = PTR_ERR(az_req);
-			goto err_out1;
+			goto err_out;
 		} else if (az_req &&
 			   test_tree_conn_flag(tcon, KSMBD_TREE_CONN_FLAG_WRITABLE)) {
 			int err;
@@ -5579,7 +5567,7 @@ resolve_path:
 			    le32_to_cpu(az_req->ccontext.DataLength) <
 			    sizeof(struct create_alloc_size_req)) {
 				rc = -EINVAL;
-				goto err_out1;
+				goto err_out;
 			}
 			alloc_size = le64_to_cpu(az_req->AllocationSize);
 			fp->allocation_size_set = true;
@@ -5607,7 +5595,7 @@ resolve_path:
 		context = smb2_find_context_vals(req, SMB2_CREATE_QUERY_ON_DISK_ID, 4);
 		if (IS_ERR(context)) {
 			rc = PTR_ERR(context);
-			goto err_out1;
+			goto err_out;
 		} else if (context) {
 			ksmbd_debug(SMB, "get query on disk id context\n");
 			query_disk_id = 1;
@@ -5617,14 +5605,14 @@ resolve_path:
 			context = smb2_find_context_vals(req, SMB2_CREATE_AAPL, 4);
 			if (IS_ERR(context)) {
 				rc = PTR_ERR(context);
-				goto err_out1;
+				goto err_out;
 			} else if (context) {
 				struct aapl_server_query_req *aapl_req;
 
 				if (le32_to_cpu(context->DataLength) <
 				    sizeof(struct aapl_server_query_req)) {
 					rc = -EINVAL;
-					goto err_out1;
+					goto err_out;
 				}
 
 				aapl_req = (struct aapl_server_query_req *)
@@ -5642,7 +5630,7 @@ resolve_path:
 			context = smb2_find_context_vals(req, SMB2_CREATE_AAPL, 4);
 			if (IS_ERR(context)) {
 				rc = PTR_ERR(context);
-				goto err_out1;
+				goto err_out;
 			} else if (context)
 				conn->is_aapl = true;
 		}
@@ -5650,7 +5638,7 @@ resolve_path:
 
 	rc = ksmbd_vfs_getattr(&path, &stat);
 	if (rc)
-		goto err_out1;
+		goto err_out;
 
 	if (stat.result_mask & STATX_BTIME)
 		fp->create_time = ksmbd_UnixTimeToNT(stat.btime);
@@ -5807,10 +5795,23 @@ resolve_path:
 	if (maximal_access_ctxt) {
 		struct create_context *mxac_ccontext;
 
-		if (maximal_access == 0)
-			ksmbd_vfs_query_maximal_access(idmap,
-						       path.dentry,
-						       &maximal_access);
+		if (maximal_access == 0) {
+			const struct path *mxac_path = &fp->filp->f_path;
+			int mxac_rc;
+
+			maximal_access = FILE_MAXIMAL_ACCESS_LE;
+			mxac_rc = smb_check_perm_dacl(conn, mxac_path,
+						      &maximal_access, 0,
+						      sess->user->uid,
+						      ksmbd_user_authenticated(sess->user),
+						      false);
+			if (mxac_rc)
+				maximal_access = 0;
+			else if (maximal_access == FILE_MAXIMAL_ACCESS_LE)
+				ksmbd_vfs_query_maximal_access(mnt_idmap(mxac_path->mnt),
+							       mxac_path->dentry,
+							       &maximal_access);
+		}
 		mxac_ccontext = (struct create_context *)(rsp->Buffer +
 				le32_to_cpu(rsp->CreateContextsLength));
 		contxt_cnt++;
@@ -5930,7 +5931,7 @@ resolve_path:
 	}
 
 err_out:
-	if (rc && (file_present || created))
+	if (file_present || created)
 		path_put(&path);
 
 err_out1:
