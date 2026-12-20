@@ -532,6 +532,17 @@ int ksmbd_smb2_check_message(struct ksmbd_work *work)
 			goto validate_credit;
 
 		/*
+		 * SMB 3.1.1 TREE_CONNECT with extension contexts has trailing
+		 * context data after PathName; validate in smb2_tree_connect().
+		 */
+		if (command == SMB2_TREE_CONNECT_HE &&
+		    work->conn->dialect == SMB311_PROT_ID &&
+		    (((struct smb2_tree_connect_req *)hdr)->Flags &
+		     SMB2_TREE_CONNECT_FLAG_EXTENSION_PRESENT) &&
+		    clc_len < len)
+			goto validate_credit;
+
+		/*
 		 * Allow a message that padded to 8byte boundary.
 		 * Linux 4.19.217 with smb 3.0.2 are sometimes
 		 * sending messages where the cls_len is exactly

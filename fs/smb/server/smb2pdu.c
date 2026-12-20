@@ -3140,6 +3140,54 @@ out_err:
 	return rc;
 }
 
+static int smb2_validate_tree_connect_ext(struct smb2_tree_connect_req *req,
+					  unsigned int pdu_len,
+					  unsigned int path_off,
+					  unsigned int path_len)
+{
+	struct smb2_tree_connect_req_extension *ext;
+	unsigned int ext_end, ctx_off, ctx_cnt, i;
+
+	ext_end = offsetof(struct smb2_tree_connect_req, Buffer) +
+		sizeof(*ext);
+	if (pdu_len < ext_end || path_off < ext_end ||
+	    (u64)path_off + path_len > pdu_len)
+		return -EINVAL;
+
+	ext = (struct smb2_tree_connect_req_extension *)req->Buffer;
+	ctx_off = le32_to_cpu(ext->TreeConnectContextOffset);
+	ctx_cnt = le16_to_cpu(ext->TreeConnectContextCount);
+	if (!ctx_cnt)
+		return 0;
+
+	if ((ctx_off & 7) || ctx_off < path_off + path_len ||
+	    ctx_off >= pdu_len)
+		return -EINVAL;
+
+	for (i = 0; i < ctx_cnt; i++) {
+		struct tree_connect_contexts *ctx;
+		unsigned int ctxt_len;
+
+		if (ctx_off > pdu_len || pdu_len - ctx_off < sizeof(*ctx))
+			return -EINVAL;
+
+		ctx = (struct tree_connect_contexts *)((char *)req + ctx_off);
+		ctxt_len = sizeof(*ctx) + le16_to_cpu(ctx->DataLength);
+		if (ctxt_len > pdu_len - ctx_off)
+			return -EINVAL;
+
+		if (i + 1 < ctx_cnt) {
+			unsigned int next_off = round_up(ctxt_len, 8);
+
+			if (next_off > pdu_len - ctx_off)
+				return -EINVAL;
+			ctx_off += next_off;
+		}
+	}
+
+	return 0;
+}
+
 /**
  * smb2_tree_connect() - handler for smb2 tree connect command
  * @work:	smb work containing smb request buffer
@@ -3156,14 +3204,31 @@ int smb2_tree_connect(struct ksmbd_work *work)
 	struct ksmbd_tree_conn_status status;
 	struct ksmbd_tree_connect *tree_conn = NULL;
 	struct ksmbd_share_config *share = NULL;
+	unsigned int path_off, path_len, pdu_len;
 	int rc = -EINVAL;
 
 	ksmbd_debug(SMB, "Received smb2 tree connect request\n");
 
 	WORK_BUFFERS(work, req, rsp);
 
-	treename = smb_strndup_from_utf16((char *)req + le16_to_cpu(req->PathOffset),
-					  le16_to_cpu(req->PathLength), true,
+	pdu_len = le32_to_cpu(req->hdr.NextCommand);
+	if (!pdu_len)
+		pdu_len = get_rfc1002_len(work->request_buf) -
+			work->next_smb2_rcv_hdr_off;
+	path_off = le16_to_cpu(req->PathOffset);
+	path_len = le16_to_cpu(req->PathLength);
+
+	if (conn->dialect == SMB311_PROT_ID &&
+	    (req->Flags & SMB2_TREE_CONNECT_FLAG_EXTENSION_PRESENT)) {
+		if (smb2_validate_tree_connect_ext(req, pdu_len, path_off,
+						   path_len)) {
+			status.ret = -EINVAL;
+			goto out_err1;
+		}
+	}
+
+	treename = smb_strndup_from_utf16((char *)req + path_off,
+					  path_len, true,
 					  conn->local_nls);
 	if (IS_ERR(treename)) {
 		pr_err("treename is NULL\n");
@@ -3243,28 +3308,34 @@ out_err1:
 	 */
 	rsp->Capabilities = 0;
 	rsp->Reserved = 0;
-	/* default manual caching */
-	rsp->ShareFlags = SMB2_SHAREFLAG_MANUAL_CACHING;
-	/* Tell the client that READ requests may request compressed responses. */
-	if (conn->dialect == SMB311_PROT_ID &&
-	    conn->compress_algorithm != SMB3_COMPRESS_NONE)
-		rsp->ShareFlags |= cpu_to_le32(SMB2_SHAREFLAG_COMPRESS_DATA);
-	if (share && test_share_config_flag(share,
-					    KSMBD_SHARE_FLAG_HIDE_UNREADABLE))
-		rsp->ShareFlags |=
-			cpu_to_le32(SMB2_SHAREFLAG_ACCESS_BASED_DIRECTORY_ENUM);
+	if (share && test_share_config_flag(share, KSMBD_SHARE_FLAG_PIPE)) {
+		rsp->ShareFlags = cpu_to_le32(SMB2_SHAREFLAG_NO_CACHING);
+	} else {
+		/* default manual caching */
+		rsp->ShareFlags = cpu_to_le32(SMB2_SHAREFLAG_MANUAL_CACHING);
+		/* Tell the client that READ requests may request compressed responses. */
+		if (conn->dialect == SMB311_PROT_ID &&
+		    conn->compress_algorithm != SMB3_COMPRESS_NONE)
+			rsp->ShareFlags |=
+				cpu_to_le32(SMB2_SHAREFLAG_COMPRESS_DATA);
+		if (share && test_share_config_flag(share,
+						    KSMBD_SHARE_FLAG_HIDE_UNREADABLE))
+			rsp->ShareFlags |=
+				cpu_to_le32(SMB2_SHAREFLAG_ACCESS_BASED_DIRECTORY_ENUM);
+	}
 	if (share && test_share_config_flag(share,
 					    KSMBD_SHARE_FLAG_ENCRYPT_DATA))
 		rsp->ShareFlags |=
 			cpu_to_le32(SMB2_SHAREFLAG_ENCRYPT_DATA);
 
-	rc = ksmbd_iov_pin_rsp(work, rsp, sizeof(struct smb2_tree_connect_rsp));
-	if (rc) {
-		if (status.ret == KSMBD_TREE_CONN_STATUS_OK) {
+	if (status.ret == KSMBD_TREE_CONN_STATUS_OK) {
+		rc = ksmbd_iov_pin_rsp(work, rsp,
+				       sizeof(struct smb2_tree_connect_rsp));
+		if (rc) {
 			ksmbd_tree_conn_disconnect(sess, status.tree_conn);
 			status.tree_conn = NULL;
+			status.ret = KSMBD_TREE_CONN_STATUS_NOMEM;
 		}
-		status.ret = KSMBD_TREE_CONN_STATUS_NOMEM;
 	}
 
 	if (!IS_ERR(treename))
