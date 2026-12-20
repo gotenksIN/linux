@@ -2402,7 +2402,8 @@ static int ntlm_negotiate(struct ksmbd_work *work,
 	int sz, rc;
 
 	ksmbd_debug(SMB, "negotiate phase\n");
-	rc = ksmbd_decode_ntlmssp_neg_blob(negblob, negblob_len, work->conn);
+	rc = ksmbd_decode_ntlmssp_neg_blob(negblob, negblob_len, work->conn,
+					   work->sess);
 	if (rc)
 		return rc;
 
@@ -2411,7 +2412,8 @@ static int ntlm_negotiate(struct ksmbd_work *work,
 	memset(chgblob, 0, sizeof(struct challenge_message));
 
 	if (!work->conn->use_spnego) {
-		sz = ksmbd_build_ntlmssp_challenge_blob(chgblob, work->conn);
+		sz = ksmbd_build_ntlmssp_challenge_blob(chgblob, work->conn,
+							work->sess);
 		if (sz < 0)
 			return -ENOMEM;
 
@@ -2427,7 +2429,8 @@ static int ntlm_negotiate(struct ksmbd_work *work,
 		return -ENOMEM;
 
 	chgblob = (struct challenge_message *)neg_blob;
-	sz = ksmbd_build_ntlmssp_challenge_blob(chgblob, work->conn);
+	sz = ksmbd_build_ntlmssp_challenge_blob(chgblob, work->conn,
+						work->sess);
 	if (sz < 0) {
 		rc = -ENOMEM;
 		goto out;
@@ -2598,13 +2601,14 @@ static int ntlm_authenticate(struct ksmbd_work *work,
 		return 0;
 	}
 
-	if ((rsp->SessionFlags != SMB2_SESSION_FLAG_IS_GUEST_LE &&
-	     (conn->sign || server_conf.enforced_signing)) ||
-	    (req->SecurityMode & SMB2_NEGOTIATE_SIGNING_REQUIRED))
+	if (rsp->SessionFlags != SMB2_SESSION_FLAG_IS_GUEST_LE &&
+	    (conn->sign || server_conf.enforced_signing ||
+	     (req->SecurityMode & SMB2_NEGOTIATE_SIGNING_REQUIRED)))
 		sess->sign = true;
 
-	if (smb3_encryption_negotiated(conn) &&
-			!(req->Flags & SMB2_SESSION_REQ_FLAG_BINDING)) {
+	if (rsp->SessionFlags != SMB2_SESSION_FLAG_IS_GUEST_LE &&
+	    smb3_encryption_negotiated(conn) &&
+	    !(req->Flags & SMB2_SESSION_REQ_FLAG_BINDING)) {
 		conn->ops->generate_encryptionkey(conn, sess);
 		sess->enc = true;
 		if (server_conf.flags & KSMBD_GLOBAL_FLAG_SMB2_ENCRYPTION)
@@ -2702,12 +2706,16 @@ static int krb5_authenticate(struct ksmbd_work *work,
 		goto out;
 	}
 
-	if ((rsp->SessionFlags != SMB2_SESSION_FLAG_IS_GUEST_LE &&
-	    (conn->sign || server_conf.enforced_signing)) ||
-	    (req->SecurityMode & SMB2_NEGOTIATE_SIGNING_REQUIRED))
+	if (!conn->binding && sess->user && user_guest(sess->user))
+		rsp->SessionFlags = SMB2_SESSION_FLAG_IS_GUEST_LE;
+
+	if (rsp->SessionFlags != SMB2_SESSION_FLAG_IS_GUEST_LE &&
+	    (conn->sign || server_conf.enforced_signing ||
+	     (req->SecurityMode & SMB2_NEGOTIATE_SIGNING_REQUIRED)))
 		sess->sign = true;
 
-	if (smb3_encryption_negotiated(conn) &&
+	if (rsp->SessionFlags != SMB2_SESSION_FLAG_IS_GUEST_LE &&
+	    smb3_encryption_negotiated(conn) &&
 	    !(req->Flags & SMB2_SESSION_REQ_FLAG_BINDING)) {
 		conn->ops->generate_encryptionkey(conn, sess);
 		sess->enc = true;
@@ -3043,8 +3051,7 @@ out_err:
 		if (setup_in_progress)
 			ksmbd_session_unregister(conn, sess);
 
-		if (sess && conn->dialect == SMB311_PROT_ID &&
-		    (req->Flags & SMB2_SESSION_REQ_FLAG_BINDING)) {
+		if (sess && (req->Flags & SMB2_SESSION_REQ_FLAG_BINDING)) {
 			struct preauth_session *preauth_sess;
 
 			preauth_sess = ksmbd_preauth_session_lookup(conn, sess->id);

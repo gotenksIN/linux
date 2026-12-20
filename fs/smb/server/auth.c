@@ -184,6 +184,22 @@ out:
 	return rc;
 }
 
+static struct ntlmssp_auth *ksmbd_ntlmssp_state(struct ksmbd_conn *conn,
+						struct ksmbd_session *sess,
+						bool alloc)
+{
+	struct preauth_session *preauth_sess;
+
+	if (!conn->binding)
+		return &sess->ntlmssp;
+
+	preauth_sess = ksmbd_preauth_session_lookup(conn, sess->id);
+	if (!preauth_sess && alloc)
+		preauth_sess = ksmbd_preauth_session_alloc(conn, sess->id);
+
+	return preauth_sess ? &preauth_sess->ntlmssp : NULL;
+}
+
 /**
  * ksmbd_decode_ntlmssp_auth_blob() - helper function to construct
  * authenticate blob
@@ -199,10 +215,14 @@ int ksmbd_decode_ntlmssp_auth_blob(struct authenticate_message *authblob,
 				   int blob_len, struct ksmbd_conn *conn,
 				   struct ksmbd_session *sess, char *sess_key)
 {
+	struct ntlmssp_auth *ntlmssp = ksmbd_ntlmssp_state(conn, sess, false);
 	char *domain_name;
 	unsigned int nt_off, dn_off;
 	unsigned short nt_len, dn_len;
 	int ret;
+
+	if (!ntlmssp)
+		return -EINVAL;
 
 	if (blob_len < sizeof(struct authenticate_message)) {
 		ksmbd_debug(AUTH, "negotiate blob len %d too small\n",
@@ -237,13 +257,13 @@ int ksmbd_decode_ntlmssp_auth_blob(struct authenticate_message *authblob,
 	ret = ksmbd_auth_ntlmv2(conn, sess,
 				(struct ntlmv2_resp *)((char *)authblob + nt_off),
 				nt_len - CIFS_ENCPWD_SIZE,
-				domain_name, conn->ntlmssp.cryptkey, sess_key);
+				domain_name, ntlmssp->cryptkey, sess_key);
 	kfree(domain_name);
 	if (ret)
 		return ret;
 
 	/* The recovered secondary session key */
-	if (conn->ntlmssp.client_flags & NTLMSSP_NEGOTIATE_KEY_XCH) {
+	if (ntlmssp->client_flags & NTLMSSP_NEGOTIATE_KEY_XCH) {
 		struct arc4_ctx *ctx_arc4;
 		unsigned int sess_key_off, sess_key_len;
 
@@ -253,7 +273,7 @@ int ksmbd_decode_ntlmssp_auth_blob(struct authenticate_message *authblob,
 		if (blob_len < (u64)sess_key_off + sess_key_len)
 			return -EINVAL;
 
-		if (sess_key_len > CIFS_KEY_SIZE)
+		if (sess_key_len != SMB2_NTLMV2_SESSKEY_SIZE)
 			return -EINVAL;
 
 		ctx_arc4 = kmalloc_obj(*ctx_arc4, KSMBD_DEFAULT_GFP);
@@ -275,11 +295,15 @@ int ksmbd_decode_ntlmssp_auth_blob(struct authenticate_message *authblob,
  * @negblob: negotiate blob source pointer
  * @blob_len:	length of the @authblob message
  * @conn:	connection
+ * @sess:	session
  *
  */
 int ksmbd_decode_ntlmssp_neg_blob(struct negotiate_message *negblob,
-				  int blob_len, struct ksmbd_conn *conn)
+				  int blob_len, struct ksmbd_conn *conn,
+				  struct ksmbd_session *sess)
 {
+	struct ntlmssp_auth *ntlmssp;
+
 	if (blob_len < sizeof(struct negotiate_message)) {
 		ksmbd_debug(AUTH, "negotiate blob len %d too small\n",
 			    blob_len);
@@ -292,7 +316,11 @@ int ksmbd_decode_ntlmssp_neg_blob(struct negotiate_message *negblob,
 		return -EINVAL;
 	}
 
-	conn->ntlmssp.client_flags = le32_to_cpu(negblob->NegotiateFlags);
+	ntlmssp = ksmbd_ntlmssp_state(conn, sess, true);
+	if (!ntlmssp)
+		return -ENOMEM;
+
+	ntlmssp->client_flags = le32_to_cpu(negblob->NegotiateFlags);
 	return 0;
 }
 
@@ -301,18 +329,26 @@ int ksmbd_decode_ntlmssp_neg_blob(struct negotiate_message *negblob,
  * challenge blob
  * @chgblob: challenge blob source pointer to initialize
  * @conn:	connection
+ * @sess:	session
  *
  */
 unsigned int
 ksmbd_build_ntlmssp_challenge_blob(struct challenge_message *chgblob,
-				   struct ksmbd_conn *conn)
+				   struct ksmbd_conn *conn,
+				   struct ksmbd_session *sess)
 {
+	struct ntlmssp_auth *ntlmssp = ksmbd_ntlmssp_state(conn, sess, false);
 	struct target_info *tinfo;
 	wchar_t *name;
 	__u8 *target_name;
 	unsigned int flags, blob_off, blob_len, type, target_info_len = 0;
 	int len, uni_len, conv_len;
-	int cflags = conn->ntlmssp.client_flags;
+	int cflags;
+
+	if (!ntlmssp)
+		return -EINVAL;
+
+	cflags = ntlmssp->client_flags;
 
 	memcpy(chgblob->Signature, NTLMSSP_SIGNATURE, 8);
 	chgblob->MessageType = NtLmChallenge;
@@ -364,9 +400,9 @@ ksmbd_build_ntlmssp_challenge_blob(struct challenge_message *chgblob,
 	chgblob->TargetName.MaximumLength = cpu_to_le16(uni_len);
 	chgblob->TargetName.BufferOffset = cpu_to_le32(blob_off);
 
-	/* Initialize random conn challenge */
-	get_random_bytes(conn->ntlmssp.cryptkey, sizeof(__u64));
-	memcpy(chgblob->Challenge, conn->ntlmssp.cryptkey,
+	/* Initialize random challenge */
+	get_random_bytes(ntlmssp->cryptkey, sizeof(__u64));
+	memcpy(chgblob->Challenge, ntlmssp->cryptkey,
 	       CIFS_CRYPTO_KEY_SIZE);
 
 	/* Add Target Information to security buffer */

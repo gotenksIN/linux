@@ -113,8 +113,6 @@ struct ksmbd_conn {
 	int				connection_type;
 	struct ksmbd_conn_stats		stats;
 	char				ClientGUID[SMB2_CLIENT_GUID_SIZE];
-	struct ntlmssp_auth		ntlmssp;
-
 
 	struct preauth_integrity_info	*preauth_info;
 

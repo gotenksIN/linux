@@ -40,6 +40,7 @@ struct channel {
 
 struct preauth_session {
 	__u8			Preauth_HashValue[PREAUTH_HASHVALUE_SIZE];
+	struct ntlmssp_auth	ntlmssp;
 	u64			id;
 	struct list_head	preauth_entry;
 };
@@ -65,6 +66,7 @@ struct ksmbd_session {
 	__u8				*Preauth_HashValue;
 
 	char				sess_key[CIFS_KEY_SIZE];
+	struct ntlmssp_auth		ntlmssp;
 	u64				kerberos_expiry;
 
 	struct hlist_node		hlist;

@@ -902,13 +902,15 @@ struct preauth_session *ksmbd_preauth_session_alloc(struct ksmbd_conn *conn,
 {
 	struct preauth_session *sess;
 
-	sess = kmalloc_obj(struct preauth_session, KSMBD_DEFAULT_GFP);
+	sess = kzalloc_obj(struct preauth_session, KSMBD_DEFAULT_GFP);
 	if (!sess)
 		return NULL;
 
 	sess->id = sess_id;
-	memcpy(sess->Preauth_HashValue, conn->preauth_info->Preauth_HashValue,
-	       PREAUTH_HASHVALUE_SIZE);
+	if (conn->preauth_info)
+		memcpy(sess->Preauth_HashValue,
+		       conn->preauth_info->Preauth_HashValue,
+		       PREAUTH_HASHVALUE_SIZE);
 	list_add(&sess->preauth_entry, &conn->preauth_sess_table);
 
 	return sess;
@@ -921,7 +923,7 @@ void ksmbd_preauth_session_destroy(struct ksmbd_conn *conn)
 	list_for_each_entry_safe(sess, tmp, &conn->preauth_sess_table,
 				 preauth_entry) {
 		list_del(&sess->preauth_entry);
-		kfree(sess);
+		kfree_sensitive(sess);
 	}
 }
 
