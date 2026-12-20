@@ -1382,14 +1382,39 @@ struct smb2_interim_work {
 	struct ksmbd_work *in_work;
 };
 
+static bool smb2_break_can_send_interim(struct ksmbd_work *in_work)
+{
+	struct smb2_hdr *req_hdr;
+
+	if (!in_work || in_work->async_pending_sent)
+		return false;
+
+	/*
+	 * An async response cannot carry NextCommand per [MS-SMB2] 3.3.4.2.
+	 * Keep non-final compound commands synchronous while waiting for the
+	 * break so the compound response is neither detached nor duplicated.
+	 */
+	req_hdr = ksmbd_req_buf_next(in_work);
+	if (req_hdr->NextCommand)
+		return false;
+
+	return true;
+}
+
+static void smb2_break_send_interim(struct ksmbd_work *in_work)
+{
+	if (!smb2_break_can_send_interim(in_work))
+		return;
+
+	if (!setup_async_work(in_work, NULL, NULL))
+		smb2_send_interim_resp(in_work, STATUS_PENDING);
+}
+
 static void smb2_break_interim_work(struct work_struct *work)
 {
 	struct smb2_interim_work *iw = container_of(work, struct smb2_interim_work, work);
 
-	if (!setup_async_work(iw->in_work, NULL, NULL)) {
-		smb2_send_interim_resp(iw->in_work, STATUS_PENDING);
-		release_async_work(iw->in_work);
-	}
+	smb2_break_send_interim(iw->in_work);
 }
 
 struct smb2_break_work {
@@ -1424,7 +1449,7 @@ static int smb2_break_notify_with_interim(struct oplock_info *opinfo,
 		.inc_epoch = inc_epoch,
 	};
 
-	if (!in_work)
+	if (!smb2_break_can_send_interim(in_work))
 		return smb2_break_notify(opinfo, ci, expect_ack, wait_ack, inc_epoch, NULL);
 
 	if (notify_first) {
@@ -1447,10 +1472,7 @@ static int smb2_break_notify_with_interim(struct oplock_info *opinfo,
 	/* A blocked interim writer must not stop notification sends or retries. */
 	INIT_WORK_ONSTACK(&bw.work, smb2_break_notify_work);
 	ksmbd_queue_break_work(&bw.work);
-	if (!setup_async_work(in_work, NULL, NULL)) {
-		smb2_send_interim_resp(in_work, STATUS_PENDING);
-		release_async_work(in_work);
-	}
+	smb2_break_send_interim(in_work);
 	/* The caller keeps opinfo and ci alive until the notifier has finished. */
 	flush_work(&bw.work);
 	destroy_work_on_stack(&bw.work);
@@ -1494,10 +1516,8 @@ static int oplock_break(struct oplock_info *brk_opinfo, struct ksmbd_inode *ci,
 		bool wait_ack;
 		bool inc_epoch = true;
 
-		if (in_work && was_pending) {
-			setup_async_work(in_work, NULL, NULL);
-			smb2_send_interim_resp(in_work, STATUS_PENDING);
-			release_async_work(in_work);
+		if (was_pending && smb2_break_can_send_interim(in_work)) {
+			smb2_break_send_interim(in_work);
 			sent_interim = true;
 		}
 
