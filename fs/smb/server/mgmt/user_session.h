@@ -149,11 +149,11 @@ int ksmbd_acquire_tree_conn_id(struct ksmbd_session *sess);
 void ksmbd_release_tree_conn_id(struct ksmbd_session *sess, int id);
 
 int ksmbd_session_rpc_open(struct ksmbd_session *sess, char *rpc_name);
-void ksmbd_session_rpc_close(struct ksmbd_session *sess, int id);
+void ksmbd_session_rpc_close(struct ksmbd_session *sess, u64 id);
 void ksmbd_session_rpc_clear_list(struct ksmbd_session *sess);
-int ksmbd_session_rpc_method(struct ksmbd_session *sess, int id);
+int ksmbd_session_rpc_method(struct ksmbd_session *sess, u64 id);
 struct ksmbd_session_rpc *ksmbd_session_rpc_get(struct ksmbd_work *work,
-					     int id);
+						u64 id);
 void ksmbd_session_rpc_put(struct ksmbd_session_rpc *entry);
 void ksmbd_user_session_get(struct ksmbd_session *sess);
 void ksmbd_user_session_put(struct ksmbd_session *sess);

@@ -1182,7 +1182,7 @@ struct ksmbd_file *ksmbd_lookup_fd_slow(struct ksmbd_work *work, u64 id,
 {
 	struct ksmbd_file *fp;
 
-	if (!has_file_id(id)) {
+	if (is_compound_file_id(id, pid)) {
 		id = work->compound_fid;
 		pid = work->compound_pfid;
 	}

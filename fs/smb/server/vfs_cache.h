@@ -199,6 +199,11 @@ static inline bool has_file_id(u64 id)
 	return id < KSMBD_NO_FID;
 }
 
+static inline bool is_compound_file_id(u64 volatile_id, u64 persistent_id)
+{
+	return volatile_id == SMB2_NO_FID && persistent_id == SMB2_NO_FID;
+}
+
 static inline bool ksmbd_stream_fd(struct ksmbd_file *fp)
 {
 	return fp->stream.name != NULL;

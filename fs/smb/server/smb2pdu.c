@@ -606,7 +606,7 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 	} else if (rsp->Status == STATUS_SUCCESS) {
 		if (req_has_fid && req->Command != SMB2_CLOSE) {
 			/* Preserve the inherited FID when the request uses all ones. */
-			if (has_file_id(volatile_id)) {
+			if (!is_compound_file_id(volatile_id, persistent_id)) {
 				work->compound_fid = volatile_id;
 				work->compound_pfid = persistent_id;
 			}
@@ -6939,7 +6939,7 @@ int smb2_query_dir(struct ksmbd_work *work)
 	unsigned char srch_flag;
 	int buffer_sz;
 	struct smb2_query_dir_private query_dir_private = {NULL, };
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 
 	ksmbd_debug(SMB, "Received smb2 query directory request\n");
 
@@ -6949,14 +6949,12 @@ int smb2_query_dir(struct ksmbd_work *work)
 		return -EACCES;
 
 	if (work->next_smb2_rcv_hdr_off &&
-	    !has_file_id(req->VolatileFileId)) {
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
 		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
 			    work->compound_fid);
 		id = work->compound_fid;
 		pid = work->compound_pfid;
-	}
-
-	if (!has_file_id(id)) {
+	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -8159,7 +8157,7 @@ static int smb2_get_info_file(struct ksmbd_work *work,
 	int fileinfoclass = 0;
 	int rc = 0;
 	unsigned int fixed_len, req_output_len;
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 
 	if (test_share_config_flag(work->tcon->share_conf,
 				   KSMBD_SHARE_FLAG_PIPE)) {
@@ -8168,16 +8166,13 @@ static int smb2_get_info_file(struct ksmbd_work *work,
 		goto iov_pin_out;
 	}
 
-	if (work->next_smb2_rcv_hdr_off) {
-		if (!has_file_id(req->VolatileFileId)) {
-			ksmbd_debug(SMB, "Compound request set FID = %llu\n",
-				    work->compound_fid);
-			id = work->compound_fid;
-			pid = work->compound_pfid;
-		}
-	}
-
-	if (!has_file_id(id)) {
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
+		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
+			    work->compound_fid);
+		id = work->compound_fid;
+		pid = work->compound_pfid;
+	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -8317,7 +8312,7 @@ static int smb2_get_info_filesystem(struct ksmbd_work *work,
 		}
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
-		if (work->next_smb2_rcv_hdr_off && !has_file_id(id)) {
+		if (work->next_smb2_rcv_hdr_off && is_compound_file_id(id, pid)) {
 			id = work->compound_fid;
 			pid = work->compound_pfid;
 		}
@@ -8595,7 +8590,7 @@ static int smb2_get_info_sec(struct ksmbd_work *work,
 	struct smb_fattr fattr = {{0}};
 	struct inode *inode;
 	__u32 secdesclen = 0;
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 	int addition_info = le32_to_cpu(req->AdditionalInformation);
 	int rc = 0, ppntsd_size = 0, max_len;
 	size_t scratch_len = 0;
@@ -8610,16 +8605,13 @@ static int smb2_get_info_sec(struct ksmbd_work *work,
 		return -EINVAL;
 	}
 
-	if (work->next_smb2_rcv_hdr_off) {
-		if (!has_file_id(req->VolatileFileId)) {
-			ksmbd_debug(SMB, "Compound request set FID = %llu\n",
-				    work->compound_fid);
-			id = work->compound_fid;
-			pid = work->compound_pfid;
-		}
-	}
-
-	if (!has_file_id(id)) {
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
+		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
+			    work->compound_fid);
+		id = work->compound_fid;
+		pid = work->compound_pfid;
+	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -8856,7 +8848,7 @@ int smb2_close(struct ksmbd_work *work)
 	}
 
 	if (work->next_smb2_rcv_hdr_off &&
-	    !has_file_id(req->VolatileFileId)) {
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
 		if (!has_file_id(work->compound_fid)) {
 			/* file already closed, return FILE_CLOSED */
 			ksmbd_debug(SMB, "file already closed\n");
@@ -8876,6 +8868,11 @@ int smb2_close(struct ksmbd_work *work)
 		}
 	} else {
 		volatile_id = req->VolatileFileId;
+		if (!has_file_id(volatile_id)) {
+			rsp->hdr.Status = STATUS_FILE_CLOSED;
+			err = -EBADF;
+			goto out;
+		}
 	}
 	ksmbd_debug(SMB, "volatile_id = %llu\n", volatile_id);
 
@@ -9570,7 +9567,7 @@ int smb2_set_info(struct ksmbd_work *work)
 	struct ksmbd_file *fp = NULL;
 	int rc = 0;
 	bool chseq_err = false;
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 
 	ksmbd_debug(SMB, "Received smb2 set info request\n");
 
@@ -9579,15 +9576,21 @@ int smb2_set_info(struct ksmbd_work *work)
 		rsp = ksmbd_resp_buf_next(work);
 		if (smb2_compound_has_failed(work, &rsp->hdr))
 			return -EACCES;
-		if (!has_file_id(req->VolatileFileId)) {
+		if (is_compound_file_id(req->VolatileFileId,
+					req->PersistentFileId)) {
 			ksmbd_debug(SMB, "Compound request set FID = %llu\n",
 				    work->compound_fid);
 			id = work->compound_fid;
 			pid = work->compound_pfid;
+		} else {
+			id = req->VolatileFileId;
+			pid = req->PersistentFileId;
 		}
 	} else {
 		req = smb_get_msg(work->request_buf);
 		rsp = smb_get_msg(work->response_buf);
+		id = req->VolatileFileId;
+		pid = req->PersistentFileId;
 	}
 
 	if (!test_tree_conn_flag(work->tcon, KSMBD_TREE_CONN_FLAG_WRITABLE)) {
@@ -9597,14 +9600,9 @@ int smb2_set_info(struct ksmbd_work *work)
 		goto err_out;
 	}
 
-	if (!has_file_id(id)) {
-		id = req->VolatileFileId;
-		pid = req->PersistentFileId;
-	}
-
 	fp = ksmbd_lookup_fd_slow(work, id, pid);
 	if (!fp) {
-		ksmbd_debug(SMB, "Invalid id for close: %u\n", id);
+		ksmbd_debug(SMB, "Invalid id for close: %llu\n", id);
 		rc = -ENOENT;
 		goto err_out;
 	}
@@ -10124,7 +10122,7 @@ int smb2_read(struct ksmbd_work *work)
 	int rdma_transform_len = 0;
 	bool is_rdma_channel = false;
 	unsigned int max_read_size = conn->vals->max_read_size;
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 	void *aux_payload_buf;
 
 	ksmbd_debug(SMB, "Received smb2 read request\n");
@@ -10140,18 +10138,19 @@ int smb2_read(struct ksmbd_work *work)
 		rsp = ksmbd_resp_buf_next(work);
 		if (smb2_compound_has_failed(work, &rsp->hdr))
 			return -EACCES;
-		if (!has_file_id(req->VolatileFileId)) {
+		if (is_compound_file_id(req->VolatileFileId,
+					req->PersistentFileId)) {
 			ksmbd_debug(SMB, "Compound request set FID = %llu\n",
-					work->compound_fid);
+				    work->compound_fid);
 			id = work->compound_fid;
 			pid = work->compound_pfid;
+		} else {
+			id = req->VolatileFileId;
+			pid = req->PersistentFileId;
 		}
 	} else {
 		req = smb_get_msg(work->request_buf);
 		rsp = smb_get_msg(work->response_buf);
-	}
-
-	if (!has_file_id(id)) {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -10539,7 +10538,7 @@ int smb2_write(struct ksmbd_work *work)
 	bool chseq_err = false;
 	int err = 0;
 	unsigned int max_write_size = work->conn->vals->max_write_size;
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 
 	ksmbd_debug(SMB, "Received smb2 write request\n");
 
@@ -10549,14 +10548,12 @@ int smb2_write(struct ksmbd_work *work)
 		return -EACCES;
 
 	if (work->next_smb2_rcv_hdr_off &&
-	    !has_file_id(req->VolatileFileId)) {
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
 		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
 			    work->compound_fid);
 		id = work->compound_fid;
 		pid = work->compound_pfid;
-	}
-
-	if (!has_file_id(id)) {
+	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -10792,14 +10789,12 @@ int smb2_flush(struct ksmbd_work *work)
 		return -EACCES;
 
 	if (work->next_smb2_rcv_hdr_off &&
-	    !has_file_id(req->VolatileFileId)) {
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
 		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
 			    work->compound_fid);
 		id = work->compound_fid;
 		pid = work->compound_pfid;
-	}
-
-	if (!has_file_id(id)) {
+	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -11205,7 +11200,7 @@ int smb2_lock(struct ksmbd_work *work)
 	LIST_HEAD(lock_list);
 	LIST_HEAD(rollback_list);
 	int prior_lock = 0;
-	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
+	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 	bool lock_replayed;
 	bool virtual_lock;
 
@@ -11230,14 +11225,12 @@ int smb2_lock(struct ksmbd_work *work)
 	}
 
 	if (work->next_smb2_rcv_hdr_off &&
-	    !has_file_id(req->VolatileFileId)) {
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
 		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
 			    work->compound_fid);
 		id = work->compound_fid;
 		pid = work->compound_pfid;
-	}
-
-	if (!has_file_id(id)) {
+	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -12186,18 +12179,19 @@ int smb2_ioctl(struct ksmbd_work *work)
 		rsp = ksmbd_resp_buf_next(work);
 		if (smb2_compound_has_failed(work, &rsp->hdr))
 			return -EACCES;
-		if (!has_file_id(req->VolatileFileId)) {
+		if (is_compound_file_id(req->VolatileFileId,
+					req->PersistentFileId)) {
 			ksmbd_debug(SMB, "Compound request set FID = %llu\n",
 				    work->compound_fid);
 			id = work->compound_fid;
 			pid = work->compound_pfid;
+		} else {
+			id = req->VolatileFileId;
+			pid = req->PersistentFileId;
 		}
 	} else {
 		req = smb_get_msg(work->request_buf);
 		rsp = smb_get_msg(work->response_buf);
-	}
-
-	if (!has_file_id(id)) {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}

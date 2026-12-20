@@ -398,9 +398,12 @@ int ksmbd_session_rpc_open(struct ksmbd_session *sess, char *rpc_name)
 	return id;
 }
 
-void ksmbd_session_rpc_close(struct ksmbd_session *sess, int id)
+void ksmbd_session_rpc_close(struct ksmbd_session *sess, u64 id)
 {
 	struct ksmbd_session_rpc *entry;
+
+	if (id > INT_MAX)
+		return;
 
 	down_write(&sess->rpc_lock);
 	entry = xa_erase(&sess->rpc_handle_list, id);
@@ -413,10 +416,13 @@ void ksmbd_session_rpc_close(struct ksmbd_session *sess, int id)
 
 /* The reference pins the entry while waiting without holding rpc_lock. */
 struct ksmbd_session_rpc *ksmbd_session_rpc_get(struct ksmbd_work *work,
-					     int id)
+						u64 id)
 {
 	struct ksmbd_session_rpc *entry;
 	int err;
+
+	if (id > INT_MAX)
+		return ERR_PTR(-ENOENT);
 
 	down_read(&work->sess->rpc_lock);
 	entry = xa_load(&work->sess->rpc_handle_list, id);
@@ -454,11 +460,14 @@ void ksmbd_session_rpc_put(struct ksmbd_session_rpc *entry)
 	ksmbd_session_rpc_free(entry);
 }
 
-int ksmbd_session_rpc_method(struct ksmbd_session *sess, int id)
+int ksmbd_session_rpc_method(struct ksmbd_session *sess, u64 id)
 {
 	struct ksmbd_session_rpc *entry;
 
 	lockdep_assert_held(&sess->rpc_lock);
+	if (id > INT_MAX)
+		return 0;
+
 	entry = xa_load(&sess->rpc_handle_list, id);
 
 	return entry ? entry->method : 0;
