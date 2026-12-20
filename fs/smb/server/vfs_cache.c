@@ -766,6 +766,7 @@ int ksmbd_file_lock_unlock(struct ksmbd_lock *lock)
 	spin_lock(&file_locks_lock);
 	hash_for_each_possible(file_locks, cmp, hlist, (unsigned long)inode) {
 		if (cmp->fl->c.flc_file != lock->fl->c.flc_file ||
+		    cmp->zero_len != lock->zero_len ||
 		    cmp->start != lock->start || cmp->end != lock->end ||
 		    cmp->pending)
 			continue;
@@ -865,12 +866,9 @@ int ksmbd_file_lock_check(struct ksmbd_lock *lock)
 			continue;
 		}
 
-		if (cmp->fl->c.flc_file == lock->fl->c.flc_file) {
-			if (lock->flags & SMB2_LOCKFLAG_SHARED)
-				continue;
-		} else if (cmp->flags & SMB2_LOCKFLAG_SHARED) {
+		if ((cmp->flags & SMB2_LOCKFLAG_SHARED) &&
+		    (lock->flags & SMB2_LOCKFLAG_SHARED))
 			continue;
-		}
 
 		if ((cmp->zero_len && !lock->zero_len &&
 		     cmp->start > lock->start && cmp->start <= lock->end) ||

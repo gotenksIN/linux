@@ -11320,7 +11320,9 @@ int smb2_lock(struct ksmbd_work *work)
 		}
 
 		lock_end = lock_length ? lock_start + lock_length - 1 : lock_start;
-		virtual_lock = lock_end > OFFSET_MAX;
+		virtual_lock = lock_end > OFFSET_MAX ||
+			(!(flags & SMB2_LOCKFLAG_UNLOCK) &&
+			 !(flags & SMB2_LOCKFLAG_FAIL_IMMEDIATELY));
 
 		/* Lock the representable portion in VFS as well. */
 		if (lock_start > OFFSET_MAX) {
@@ -11387,8 +11389,7 @@ int smb2_lock(struct ksmbd_work *work)
 		if (smb_lock->virtual_lock &&
 		    !(smb_lock->flags & SMB2_LOCKFLAG_UNLOCK))
 			goto no_check_cl;
-		if (smb_lock->virtual_lock &&
-		    (smb_lock->flags & SMB2_LOCKFLAG_UNLOCK)) {
+		if (smb_lock->flags & SMB2_LOCKFLAG_UNLOCK) {
 			err = ksmbd_file_lock_unlock(smb_lock);
 			if (err) {
 				rsp->hdr.Status = STATUS_RANGE_NOT_LOCKED;
@@ -11398,10 +11399,6 @@ int smb2_lock(struct ksmbd_work *work)
 			smb2_free_ksmbd_lock(smb_lock);
 			continue;
 		}
-
-		if (!(smb_lock->flags & SMB2_LOCKFLAG_UNLOCK) &&
-		    !(smb_lock->flags & SMB2_LOCKFLAG_FAIL_IMMEDIATELY))
-			goto no_check_cl;
 
 		err = ksmbd_file_lock_check(smb_lock);
 		if (err) {
