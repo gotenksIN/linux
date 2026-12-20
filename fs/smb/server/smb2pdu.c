@@ -8055,6 +8055,12 @@ static int get_file_stream_info(struct ksmbd_work *work,
 	int buf_free_len;
 	int ret;
 
+	if (!(fp->daccess & FILE_READ_ATTRIBUTES_LE)) {
+		ksmbd_debug(SMB, "no right to read the attributes : 0x%x\n",
+			    fp->daccess);
+		return -EACCES;
+	}
+
 	if (req_output_len < FILE_STREAM_INFORMATION_SIZE) {
 		rsp->hdr.Status = STATUS_INFO_LENGTH_MISMATCH;
 		return -EINVAL;
@@ -9187,16 +9193,29 @@ int smb2_close(struct ksmbd_work *work)
 			goto out;
 		}
 
-		ret = vfs_getattr(&fp->filp->f_path, &stat, STATX_BASIC_STATS,
-				  AT_STATX_SYNC_AS_STAT);
+		ret = get_file_allocation_stat(fp, &stat);
 		if (ret) {
 			ksmbd_fd_put(work, fp);
+			ksmbd_close_fd(work, volatile_id);
+			err = ret;
 			goto out;
 		}
 
 		rsp->Flags = SMB2_CLOSE_FLAG_POSTQUERY_ATTRIB;
-		rsp->AllocationSize = cpu_to_le64(fp->allocation_size);
-		rsp->EndOfFile = cpu_to_le64(stat.size);
+		if (ksmbd_stream_fd(fp)) {
+			loff_t seof = ksmbd_stream_eof(fp);
+
+			rsp->AllocationSize = cpu_to_le64((u64)seof);
+			rsp->EndOfFile = cpu_to_le64((u64)seof);
+		} else {
+			if (!S_ISDIR(stat.mode) &&
+			    stat.size > fp->allocation_size)
+				fp->allocation_size =
+					round_up(stat.size, stat.blksize);
+			rsp->AllocationSize = cpu_to_le64(fp->allocation_size);
+			rsp->EndOfFile = S_ISDIR(stat.mode) ?
+					 0 : cpu_to_le64(stat.size);
+		}
 		rsp->Attributes = fp->f_ci->m_fattr;
 		rsp->CreationTime = cpu_to_le64(fp->create_time);
 		time = ksmbd_UnixTimeToNT(stat.atime);
@@ -10513,7 +10532,7 @@ int smb2_read(struct ksmbd_work *work)
 	if (err)
 		goto out;
 
-	if (!(fp->daccess & (FILE_READ_DATA_LE | FILE_READ_ATTRIBUTES_LE))) {
+	if (!(fp->daccess & (FILE_READ_DATA_LE | FILE_EXECUTE_LE))) {
 		pr_err("Not permitted to read : 0x%x\n", fp->daccess);
 		err = -EACCES;
 		goto out;
@@ -11120,7 +11139,10 @@ int smb2_flush(struct ksmbd_work *work)
 	return ksmbd_iov_pin_rsp(work, rsp, sizeof(struct smb2_flush_rsp));
 
 out:
-	rsp->hdr.Status = STATUS_INVALID_HANDLE;
+	if (err == -EACCES)
+		rsp->hdr.Status = STATUS_ACCESS_DENIED;
+	else
+		rsp->hdr.Status = STATUS_INVALID_HANDLE;
 	smb2_set_err_rsp(work);
 	return err;
 }

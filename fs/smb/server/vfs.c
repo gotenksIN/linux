@@ -633,6 +633,15 @@ int ksmbd_vfs_fsync(struct ksmbd_work *work, u64 fid, u64 p_id)
 		pr_err("failed to get filp for fid %llu\n", fid);
 		return -ENOENT;
 	}
+	/*
+	 * Per [MS-FSA] 2.1.5.6: regular files require FILE_WRITE_DATA or
+	 * FILE_APPEND_DATA; directories require FILE_ADD_FILE or
+	 * FILE_ADD_SUBDIRECTORY, which share the same access mask bits.
+	 */
+	if (!(fp->daccess & (FILE_WRITE_DATA_LE | FILE_APPEND_DATA_LE))) {
+		ksmbd_fd_put(work, fp);
+		return -EACCES;
+	}
 	err = vfs_fsync(fp->filp, 0);
 	if (err < 0)
 		pr_err("smb fsync failed, err = %d\n", err);
