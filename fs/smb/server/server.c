@@ -234,6 +234,8 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 			ksmbd_conn_abort(conn);
 			return;
 		}
+
+		ksmbd_conn_enqueue_request(work);
 	}
 
 	if (conn->ops->allocate_rsp_buf(work))
@@ -418,7 +420,10 @@ static int queue_ksmbd_work(struct ksmbd_conn *conn)
 	work->request_buf = conn->request_buf;
 	conn->request_buf = NULL;
 
-	ksmbd_conn_enqueue_request(work);
+	atomic_inc(&conn->req_running);
+	if (!conn->ops->is_transform_hdr ||
+	    !conn->ops->is_transform_hdr(work->request_buf))
+		ksmbd_conn_enqueue_request(work);
 	ksmbd_conn_r_count_inc(conn);
 	/* update activity on connection */
 	conn->last_active = jiffies;

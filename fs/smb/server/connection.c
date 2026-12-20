@@ -355,17 +355,13 @@ bool ksmbd_conn_lookup_dialect(struct ksmbd_conn *c)
 void ksmbd_conn_enqueue_request(struct ksmbd_work *work)
 {
 	struct ksmbd_conn *conn = work->conn;
-	struct list_head *requests_queue = NULL;
 
-	if (conn->ops->get_cmd_val(work) != SMB2_CANCEL_HE)
-		requests_queue = &conn->requests;
+	if (conn->ops->get_cmd_val(work) == SMB2_CANCEL_HE)
+		return;
 
-	atomic_inc(&conn->req_running);
-	if (requests_queue) {
-		spin_lock(&conn->request_lock);
-		list_add_tail(&work->request_entry, requests_queue);
-		spin_unlock(&conn->request_lock);
-	}
+	spin_lock(&conn->request_lock);
+	list_add_tail(&work->request_entry, &conn->requests);
+	spin_unlock(&conn->request_lock);
 }
 
 void ksmbd_conn_try_dequeue_request(struct ksmbd_work *work)
