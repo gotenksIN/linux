@@ -187,8 +187,8 @@ static int smb2_get_data_area_len(unsigned int *off, unsigned int *len,
 		break;
 	}
 
-	if (*off > 4096) {
-		ksmbd_debug(SMB, "offset %d too large\n", *off);
+	if (hdr->Command != SMB2_CREATE && *off > 4096) {
+		ksmbd_debug(SMB, "offset %u too large\n", *off);
 		ret = -EINVAL;
 	} else if ((u64)*off + *len > MAX_STREAM_PROT_LEN) {
 		ksmbd_debug(SMB, "Request is larger than maximum stream protocol length(%u): %llu\n",
