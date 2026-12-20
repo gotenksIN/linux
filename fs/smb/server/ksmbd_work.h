@@ -97,6 +97,8 @@ struct ksmbd_work {
 	bool				session_setup_reauth:1;
 	/* Retain the binding decision for response signing and preauth hashing. */
 	bool				session_setup_binding:1;
+	/* Credits for the current command were already granted on STATUS_PENDING. */
+	bool				async_credits_granted:1;
 
 	unsigned int                    remote_key;
 	/* cancel works (protected by conn->request_lock) */

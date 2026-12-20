@@ -347,7 +347,7 @@ next_cmd:
 		 * Call smb2_set_rsp_credits() function to set number of credits
 		 * granted in hdr of smb2 response.
 		 */
-		if (conn->ops->set_rsp_credits) {
+		if (conn->ops->set_rsp_credits && !work->async_credits_granted) {
 			if (msg_verified) {
 				spin_lock(&conn->credits_lock);
 				rc = conn->ops->set_rsp_credits(work);

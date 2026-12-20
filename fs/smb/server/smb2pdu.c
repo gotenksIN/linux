@@ -660,6 +660,7 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 		    work->next_smb2_rsp_hdr_off);
 
 	rsp_hdr = ksmbd_resp_buf_next(work);
+	work->async_credits_granted = false;
 
 	if (!(rcv_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
 		ksmbd_debug(SMB, "related flag should be set\n");
@@ -1373,10 +1374,14 @@ static void smb2_send_interim_compound_prefix(struct ksmbd_work *work)
 	/*
 	 * The responses before the async command are sent as a standalone
 	 * compound response. The last response in this prefix must terminate
-	 * the chain.
+	 * the chain and carry any credits accumulated by earlier commands.
 	 */
 	rsp_hdr = ksmbd_resp_buf_curr(work);
 	rsp_hdr->NextCommand = 0;
+	if (work->credits_granted) {
+		rsp_hdr->CreditRequest = cpu_to_le16(work->credits_granted);
+		work->credits_granted = 0;
+	}
 	if ((rsp_hdr->Flags & SMB2_FLAGS_SIGNED) && work->sess &&
 	    work->conn->ops->set_sign_rsp)
 		work->conn->ops->set_sign_rsp(work);
@@ -1410,12 +1415,39 @@ void smb2_send_interim_resp(struct ksmbd_work *work, __le32 status)
 		return;
 	}
 
-	if (status == STATUS_PENDING)
+	if (status == STATUS_PENDING) {
+		struct ksmbd_conn *conn = work->conn;
+
 		smb2_send_interim_compound_prefix(work);
+		if (!work->async_credits_granted && conn->ops->set_rsp_credits) {
+			int rc;
+
+			spin_lock(&conn->credits_lock);
+			rc = conn->ops->set_rsp_credits(work);
+			spin_unlock(&conn->credits_lock);
+			if (!rc) {
+				if (work->credits_granted) {
+					struct smb2_hdr *hdr =
+						ksmbd_resp_buf_next(work);
+
+					hdr->CreditRequest =
+						cpu_to_le16(work->credits_granted);
+					work->credits_granted = 0;
+				}
+				work->async_credits_granted = true;
+			}
+		}
+	}
 
 	in_work->conn = work->conn;
 	memcpy(smb_get_msg(in_work->response_buf), ksmbd_resp_buf_next(work),
 	       __SMB2_HEADER_STRUCTURE_SIZE);
+	if (status == STATUS_PENDING) {
+		struct smb2_hdr *hdr = ksmbd_resp_buf_next(work);
+
+		/* Final async response must carry CreditResponse = 0. */
+		hdr->CreditRequest = 0;
+	}
 
 	rsp_hdr = smb_get_msg(in_work->response_buf);
 	rsp_hdr->Flags |= SMB2_FLAGS_ASYNC_COMMAND;
