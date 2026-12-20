@@ -99,7 +99,10 @@ struct ksmbd_work {
 	bool				session_setup_binding:1;
 
 	unsigned int                    remote_key;
-	/* cancel works */
+	/* cancel works (protected by conn->request_lock) */
+	__le64				curr_req_mid;
+	__le64				pending_cancel_mid;
+	bool				has_pending_cancel;
 	int                             async_id;
 	void                            **cancel_argv;
 	void                            (*cancel_fn)(void **argv);

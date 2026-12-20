@@ -355,11 +355,14 @@ bool ksmbd_conn_lookup_dialect(struct ksmbd_conn *c)
 void ksmbd_conn_enqueue_request(struct ksmbd_work *work)
 {
 	struct ksmbd_conn *conn = work->conn;
+	struct smb2_hdr *hdr = smb_get_msg(work->request_buf);
 
 	if (conn->ops->get_cmd_val(work) == SMB2_CANCEL_HE)
 		return;
 
 	spin_lock(&conn->request_lock);
+	if (hdr->ProtocolId == SMB2_PROTO_NUMBER)
+		work->curr_req_mid = hdr->MessageId;
 	list_add_tail(&work->request_entry, &conn->requests);
 	spin_unlock(&conn->request_lock);
 }

@@ -622,7 +622,19 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 	inc_rfc1001_len(work->response_buf, new_len - len);
 	rsp->NextCommand = cpu_to_le32(new_len);
 
+	spin_lock(&work->conn->request_lock);
 	work->next_smb2_rcv_hdr_off += next_hdr_offset;
+	rcv_hdr = ksmbd_req_buf_next(work);
+	work->curr_req_mid = rcv_hdr->MessageId;
+	if (work->has_pending_cancel &&
+	    work->pending_cancel_mid == rcv_hdr->MessageId) {
+		work->has_pending_cancel = false;
+		WRITE_ONCE(work->state, KSMBD_WORK_CANCELLED);
+	} else {
+		WRITE_ONCE(work->state, KSMBD_WORK_ACTIVE);
+	}
+	spin_unlock(&work->conn->request_lock);
+
 	work->curr_smb2_rsp_hdr_off = work->next_smb2_rsp_hdr_off;
 	work->next_smb2_rsp_hdr_off += new_len;
 	ksmbd_debug(SMB,
@@ -631,7 +643,6 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 		    work->next_smb2_rsp_hdr_off);
 
 	rsp_hdr = ksmbd_resp_buf_next(work);
-	rcv_hdr = ksmbd_req_buf_next(work);
 
 	if (!(rcv_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
 		ksmbd_debug(SMB, "related flag should be set\n");
@@ -1176,12 +1187,18 @@ smb2_get_name(const char *src, const int maxlen, struct nls_table *local_nls)
 
 /* Link a fully initialized async work item unless the connection is closing. */
 static bool ksmbd_conn_link_async_request(struct ksmbd_conn *conn,
-					  struct ksmbd_work *work)
+					  struct ksmbd_work *work,
+					  int id, void (*fn)(void **),
+					  void **arg)
 {
 	bool linked = false;
 
 	spin_lock(&conn->request_lock);
 	if (!ksmbd_conn_exiting(conn) && !ksmbd_conn_releasing(conn)) {
+		work->asynchronous = true;
+		work->async_id = id;
+		work->cancel_fn = fn;
+		work->cancel_argv = arg;
 		if (list_empty(&work->async_request_entry))
 			list_add_tail(&work->async_request_entry,
 				      &conn->async_requests);
@@ -1202,16 +1219,8 @@ int setup_async_work(struct ksmbd_work *work, void (*fn)(void **), void **arg)
 		pr_err("Failed to alloc async message id\n");
 		return id;
 	}
-	work->asynchronous = true;
-	work->async_id = id;
-	work->cancel_fn = fn;
-	work->cancel_argv = arg;
 
-	if (!ksmbd_conn_link_async_request(conn, work)) {
-		work->asynchronous = false;
-		work->async_id = 0;
-		work->cancel_fn = NULL;
-		work->cancel_argv = NULL;
+	if (!ksmbd_conn_link_async_request(conn, work, id, fn, arg)) {
 		ksmbd_release_id(&conn->async_ida, id);
 		return -ESHUTDOWN;
 	}
@@ -1226,15 +1235,17 @@ int setup_async_work(struct ksmbd_work *work, void (*fn)(void **), void **arg)
 void release_async_work(struct ksmbd_work *work)
 {
 	struct ksmbd_conn *conn = work->conn;
+	void **argv;
 
 	spin_lock(&conn->request_lock);
 	list_del_init(&work->async_request_entry);
+	work->cancel_fn = NULL;
+	argv = work->cancel_argv;
+	work->cancel_argv = NULL;
 	spin_unlock(&conn->request_lock);
 
 	work->asynchronous = 0;
-	work->cancel_fn = NULL;
-	kfree(work->cancel_argv);
-	work->cancel_argv = NULL;
+	kfree(argv);
 	if (work->async_id) {
 		ksmbd_release_id(&conn->async_ida, work->async_id);
 		work->async_id = 0;
@@ -10545,6 +10556,41 @@ out:
 	return err;
 }
 
+static bool smb2_cancel_match_chained(struct ksmbd_work *iter, __le64 mid,
+				      __le16 *cmd)
+{
+	unsigned int pdu_len = get_rfc1002_len(iter->request_buf);
+	unsigned int off = iter->next_smb2_rcv_hdr_off;
+	char *msg = smb_get_msg(iter->request_buf);
+
+	if (pdu_len < sizeof(struct smb2_hdr))
+		return false;
+
+	while (off <= pdu_len - sizeof(struct smb2_hdr)) {
+		struct smb2_hdr *chdr = (struct smb2_hdr *)(msg + off);
+		unsigned int next_cmd = le32_to_cpu(chdr->NextCommand);
+		unsigned int next_off;
+
+		if (!next_cmd || (next_cmd & 7))
+			break;
+		if (check_add_overflow(off, next_cmd, &next_off))
+			break;
+		if (next_off > pdu_len - sizeof(struct smb2_hdr))
+			break;
+
+		off = next_off;
+		chdr = (struct smb2_hdr *)(msg + off);
+		if (chdr->ProtocolId != SMB2_PROTO_NUMBER)
+			break;
+		if (chdr->MessageId == mid) {
+			*cmd = chdr->Command;
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /**
  * smb2_cancel() - handler for smb2 cancel command
  * @work:	smb work containing cancel command buffer
@@ -10572,7 +10618,7 @@ int smb2_cancel(struct ksmbd_work *work)
 		spin_lock(&conn->request_lock);
 		list_for_each_entry(iter, command_list,
 				    async_request_entry) {
-			chdr = smb_get_msg(iter->request_buf);
+			chdr = ksmbd_req_buf_next(iter);
 
 			if (iter->async_id !=
 			    le64_to_cpu(hdr->Id.AsyncId))
@@ -10604,23 +10650,41 @@ int smb2_cancel(struct ksmbd_work *work)
 
 		spin_lock(&conn->request_lock);
 		list_for_each_entry(iter, command_list, request_entry) {
-			chdr = smb_get_msg(iter->request_buf);
+			__le16 cmd;
 
-			if (chdr->MessageId != hdr->MessageId ||
-			    iter == work)
+			if (iter == work)
 				continue;
 
-			if (cmpxchg(&iter->state, KSMBD_WORK_ACTIVE,
-				    KSMBD_WORK_CANCELLED) != KSMBD_WORK_ACTIVE)
-				break;
+			chdr = smb_get_msg(iter->request_buf);
+			if (chdr->ProtocolId != SMB2_PROTO_NUMBER)
+				continue;
 
-			ksmbd_debug(SMB,
-				    "smb2 with mid %llu cancelled command = 0x%x\n",
-				    le64_to_cpu(hdr->MessageId),
-				    le16_to_cpu(chdr->Command));
-			if (iter->cancel_fn)
-				iter->cancel_fn(iter->cancel_argv);
-			break;
+			if (iter->curr_req_mid == hdr->MessageId) {
+				chdr = ksmbd_req_buf_next(iter);
+				if (cmpxchg(&iter->state, KSMBD_WORK_ACTIVE,
+					    KSMBD_WORK_CANCELLED) !=
+				    KSMBD_WORK_ACTIVE)
+					break;
+
+				ksmbd_debug(SMB,
+					    "smb2 with mid %llu cancelled command = 0x%x\n",
+					    le64_to_cpu(hdr->MessageId),
+					    le16_to_cpu(chdr->Command));
+				if (iter->cancel_fn)
+					iter->cancel_fn(iter->cancel_argv);
+				break;
+			}
+
+			if (smb2_cancel_match_chained(iter, hdr->MessageId,
+						      &cmd)) {
+				iter->pending_cancel_mid = hdr->MessageId;
+				iter->has_pending_cancel = true;
+				ksmbd_debug(SMB,
+					    "smb2 with mid %llu pre-cancelled command = 0x%x\n",
+					    le64_to_cpu(hdr->MessageId),
+					    le16_to_cpu(cmd));
+				break;
+			}
 		}
 		spin_unlock(&conn->request_lock);
 	}
@@ -10740,6 +10804,10 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 			break;
 
 		if (!async) {
+			if (READ_ONCE(work->state) == KSMBD_WORK_CANCELLED) {
+				rsp->hdr.Status = STATUS_CANCELLED;
+				return -ECANCELED;
+			}
 			argv = kmalloc_obj(*argv, KSMBD_DEFAULT_GFP);
 			if (!argv)
 				return -ENOMEM;
@@ -10750,6 +10818,12 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 				return ret;
 			}
 			async = true;
+
+			if (READ_ONCE(work->state) == KSMBD_WORK_CANCELLED) {
+				release_async_work(work);
+				rsp->hdr.Status = STATUS_CANCELLED;
+				return -ECANCELED;
+			}
 
 			read_lock(&work->sess->file_table.lock);
 			if (fp->f_state != FP_INITED) {
@@ -11094,6 +11168,20 @@ skip:
 				if (rc) {
 					kfree(argv);
 					err = -ENOMEM;
+					if (smb_lock->virtual_lock) {
+						ksmbd_vfs_posix_lock_unblock(flock);
+						locks_wake_up(flock);
+						goto out;
+					}
+					smb2_free_blocked_lock(flock);
+					kfree(smb_lock);
+					goto out;
+				}
+				if (READ_ONCE(work->state) ==
+				    KSMBD_WORK_CANCELLED) {
+					release_async_work(work);
+					rsp->hdr.Status = STATUS_CANCELLED;
+					err = -ECANCELED;
 					if (smb_lock->virtual_lock) {
 						ksmbd_vfs_posix_lock_unblock(flock);
 						locks_wake_up(flock);
@@ -12800,6 +12888,11 @@ int smb2_notify(struct ksmbd_work *work)
 		goto out;
 	}
 	async_work = true;
+
+	if (READ_ONCE(work->state) == KSMBD_WORK_CANCELLED) {
+		rsp->hdr.Status = STATUS_CANCELLED;
+		goto out;
+	}
 
 	/*
 	 * Handle close holds the file-table write lock while it marks the
