@@ -107,11 +107,18 @@ static int ndr_write_string(struct ndr *n, char *value)
 	return 0;
 }
 
+static bool ndr_has_bytes(const struct ndr *n, size_t sz)
+{
+	if (n->length < 0 || n->offset < 0 || n->offset > n->length)
+		return false;
+	return sz <= (size_t)(n->length - n->offset);
+}
+
 static int ndr_read_string(struct ndr *n, void *value, size_t sz)
 {
 	int len;
 
-	if (n->offset + sz > n->length)
+	if (!ndr_has_bytes(n, sz))
 		return -EINVAL;
 
 	len = strnlen(ndr_get_field(n), sz);
@@ -125,7 +132,7 @@ static int ndr_read_string(struct ndr *n, void *value, size_t sz)
 
 static int ndr_read_bytes(struct ndr *n, void *value, size_t sz)
 {
-	if (n->offset + sz > n->length)
+	if (!ndr_has_bytes(n, sz))
 		return -EINVAL;
 
 	if (value)
@@ -136,7 +143,7 @@ static int ndr_read_bytes(struct ndr *n, void *value, size_t sz)
 
 static int ndr_read_int16(struct ndr *n, __u16 *value)
 {
-	if (n->offset + sizeof(__u16) > n->length)
+	if (!ndr_has_bytes(n, sizeof(__u16)))
 		return -EINVAL;
 
 	if (value)
@@ -147,7 +154,7 @@ static int ndr_read_int16(struct ndr *n, __u16 *value)
 
 static int ndr_read_int32(struct ndr *n, __u32 *value)
 {
-	if (n->offset + sizeof(__u32) > n->length)
+	if (!ndr_has_bytes(n, sizeof(__u32)))
 		return -EINVAL;
 
 	if (value)
@@ -158,7 +165,7 @@ static int ndr_read_int32(struct ndr *n, __u32 *value)
 
 static int ndr_read_int64(struct ndr *n, __u64 *value)
 {
-	if (n->offset + sizeof(__u64) > n->length)
+	if (!ndr_has_bytes(n, sizeof(__u64)))
 		return -EINVAL;
 
 	if (value)
@@ -488,7 +495,10 @@ int ndr_decode_v4_ntacl(struct ndr *n, struct xattr_ntacl *acl)
 	if (ret)
 		return ret;
 
-	ndr_read_bytes(n, acl->desc, 10);
+	ret = ndr_read_bytes(n, acl->desc, 10);
+	if (ret)
+		return ret;
+	acl->desc[sizeof(acl->desc) - 1] = '\0';
 	if (strncmp(acl->desc, "posix_acl", 9)) {
 		pr_err("Invalid acl description : %s\n", acl->desc);
 		return -EINVAL;
@@ -503,6 +513,9 @@ int ndr_decode_v4_ntacl(struct ndr *n, struct xattr_ntacl *acl)
 	ret = ndr_read_bytes(n, acl->posix_acl_hash, XATTR_SD_HASH_SIZE);
 	if (ret)
 		return ret;
+
+	if (n->length < 0 || n->offset < 0 || n->offset >= n->length)
+		return -EINVAL;
 
 	acl->sd_size = n->length - n->offset;
 	acl->sd_buf = kzalloc(acl->sd_size, KSMBD_DEFAULT_GFP);

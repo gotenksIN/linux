@@ -1733,9 +1733,17 @@ int ksmbd_vfs_set_sd_xattr(struct ksmbd_conn *conn,
 	int rc;
 	struct ndr sd_ndr = {0}, acl_ndr = {0};
 	struct xattr_ntacl acl = {0};
-	struct xattr_smb_acl *smb_acl, *def_smb_acl = NULL;
+	struct xattr_smb_acl *smb_acl = NULL, *def_smb_acl = NULL;
+	struct smb_ntsd *sd_copy;
 	struct dentry *dentry = path->dentry;
 	struct inode *inode = d_inode(dentry);
+
+	if (len < (int)sizeof(struct smb_ntsd))
+		return -EINVAL;
+
+	sd_copy = kmemdup(pntsd, len, KSMBD_DEFAULT_GFP);
+	if (!sd_copy)
+		return -ENOMEM;
 
 	acl.version = 4;
 	acl.hash_type = XATTR_SD_HASH_TYPE_SHA256;
@@ -1744,14 +1752,20 @@ int ksmbd_vfs_set_sd_xattr(struct ksmbd_conn *conn,
 	memcpy(acl.desc, "posix_acl", 9);
 	acl.desc_len = 10;
 
-	pntsd->osidoffset =
-		cpu_to_le32(le32_to_cpu(pntsd->osidoffset) + NDR_NTSD_OFFSETOF);
-	pntsd->gsidoffset =
-		cpu_to_le32(le32_to_cpu(pntsd->gsidoffset) + NDR_NTSD_OFFSETOF);
-	pntsd->dacloffset =
-		cpu_to_le32(le32_to_cpu(pntsd->dacloffset) + NDR_NTSD_OFFSETOF);
+	if (sd_copy->osidoffset)
+		sd_copy->osidoffset =
+			cpu_to_le32(le32_to_cpu(sd_copy->osidoffset) +
+				    NDR_NTSD_OFFSETOF);
+	if (sd_copy->gsidoffset)
+		sd_copy->gsidoffset =
+			cpu_to_le32(le32_to_cpu(sd_copy->gsidoffset) +
+				    NDR_NTSD_OFFSETOF);
+	if (sd_copy->dacloffset)
+		sd_copy->dacloffset =
+			cpu_to_le32(le32_to_cpu(sd_copy->dacloffset) +
+				    NDR_NTSD_OFFSETOF);
 
-	acl.sd_buf = (char *)pntsd;
+	acl.sd_buf = (char *)sd_copy;
 	acl.sd_size = len;
 
 	sha256(acl.sd_buf, acl.sd_size, acl.hash);
@@ -1784,6 +1798,7 @@ int ksmbd_vfs_set_sd_xattr(struct ksmbd_conn *conn,
 		pr_err("Failed to store XATTR ntacl :%d\n", rc);
 
 out:
+	kfree(sd_copy);
 	kfree(sd_ndr.data);
 	kfree(acl_ndr.data);
 	kfree(smb_acl);
@@ -1842,12 +1857,33 @@ int ksmbd_vfs_get_sd_xattr(struct ksmbd_conn *conn,
 		goto out_free;
 	}
 
-	(*pntsd)->osidoffset = cpu_to_le32(le32_to_cpu((*pntsd)->osidoffset) -
-					   NDR_NTSD_OFFSETOF);
-	(*pntsd)->gsidoffset = cpu_to_le32(le32_to_cpu((*pntsd)->gsidoffset) -
-					   NDR_NTSD_OFFSETOF);
-	(*pntsd)->dacloffset = cpu_to_le32(le32_to_cpu((*pntsd)->dacloffset) -
-					   NDR_NTSD_OFFSETOF);
+	if ((*pntsd)->osidoffset) {
+		u32 off = le32_to_cpu((*pntsd)->osidoffset);
+
+		if (off < NDR_NTSD_OFFSETOF) {
+			rc = -EINVAL;
+			goto out_free;
+		}
+		(*pntsd)->osidoffset = cpu_to_le32(off - NDR_NTSD_OFFSETOF);
+	}
+	if ((*pntsd)->gsidoffset) {
+		u32 off = le32_to_cpu((*pntsd)->gsidoffset);
+
+		if (off < NDR_NTSD_OFFSETOF) {
+			rc = -EINVAL;
+			goto out_free;
+		}
+		(*pntsd)->gsidoffset = cpu_to_le32(off - NDR_NTSD_OFFSETOF);
+	}
+	if ((*pntsd)->dacloffset) {
+		u32 off = le32_to_cpu((*pntsd)->dacloffset);
+
+		if (off < NDR_NTSD_OFFSETOF) {
+			rc = -EINVAL;
+			goto out_free;
+		}
+		(*pntsd)->dacloffset = cpu_to_le32(off - NDR_NTSD_OFFSETOF);
+	}
 
 	rc = acl.sd_size;
 out_free:
