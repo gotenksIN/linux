@@ -279,7 +279,6 @@ static int handle_response(int type, void *payload, size_t sz)
 		if (handle != entry->handle)
 			continue;
 
-		entry->response = NULL;
 		/*
 		 * Response message type value should be equal to
 		 * request message type + 1.
@@ -528,8 +527,10 @@ static int ipc_validate_msg(struct ipc_msg_table_entry *entry)
 		if (entry->msg_sz < sizeof(struct ksmbd_spnego_authen_response))
 			return -EINVAL;
 
-		msg_sz = sizeof(struct ksmbd_spnego_authen_response) +
-				resp->session_key_len + resp->spnego_blob_len;
+		if (check_add_overflow(sizeof(*resp), resp->session_key_len,
+				       &msg_sz) ||
+		    check_add_overflow(msg_sz, resp->spnego_blob_len, &msg_sz))
+			return -EINVAL;
 		break;
 	}
 	case KSMBD_EVENT_SHARE_CONFIG_REQUEST:

@@ -16,8 +16,13 @@ int ksmbd_acquire_smb2_uid(struct ida *ida)
 	int id;
 
 	id = ida_alloc_min(ida, 1, KSMBD_DEFAULT_GFP);
-	if (id == 0xFFFE)
-		id = ida_alloc_min(ida, 1, KSMBD_DEFAULT_GFP);
+	if (id == 0xFFFE) {
+		int next_id;
+
+		next_id = ida_alloc_min(ida, 1, KSMBD_DEFAULT_GFP);
+		ida_free(ida, id);
+		return next_id;
+	}
 
 	return id;
 }

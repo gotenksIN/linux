@@ -224,7 +224,7 @@ static char *next_dialect(char *dialect, int *next_off, int bcount)
 {
 	dialect = dialect + *next_off;
 	*next_off = strnlen(dialect, bcount);
-	if (dialect[*next_off] != '\0')
+	if (*next_off >= bcount)
 		return NULL;
 	return dialect;
 }
