@@ -3481,6 +3481,9 @@ int smb2_tree_disconnect(struct ksmbd_work *work)
 
 	WORK_BUFFERS(work, req, rsp);
 
+	if (smb2_compound_has_failed(work, &rsp->hdr))
+		return -EACCES;
+
 	if (!tcon) {
 		ksmbd_debug(SMB, "Invalid tid %d\n", req->hdr.Id.SyncId.TreeId);
 
@@ -3531,6 +3534,9 @@ int smb2_session_logoff(struct ksmbd_work *work)
 	WORK_BUFFERS(work, req, rsp);
 
 	ksmbd_debug(SMB, "Received smb2 session logoff request\n");
+
+	if (smb2_compound_has_failed(work, &rsp->hdr))
+		return -EACCES;
 
 	ksmbd_conn_lock(conn);
 	if (!ksmbd_conn_good(conn)) {
@@ -7205,19 +7211,16 @@ static void get_internal_info_pipe(struct smb2_query_info_rsp *rsp, u64 num)
 		cpu_to_le32(sizeof(struct smb2_file_internal_info));
 }
 
-static int smb2_get_info_file_pipe(struct ksmbd_session *sess,
+static int smb2_get_info_file_pipe(struct ksmbd_session *sess, u64 id,
 				   struct smb2_query_info_req *req,
 				   struct smb2_query_info_rsp *rsp)
 {
-	u64 id;
 	int rc;
 
 	/*
 	 * Windows can sometime send query file info request on
 	 * pipe without opening it, checking error condition here
 	 */
-	id = req->VolatileFileId;
-
 	lockdep_assert_not_held(&sess->rpc_lock);
 
 	down_read(&sess->rpc_lock);
@@ -7228,7 +7231,7 @@ static int smb2_get_info_file_pipe(struct ksmbd_session *sess,
 	up_read(&sess->rpc_lock);
 
 	ksmbd_debug(SMB, "FileInfoClass %u, FileId 0x%llx\n",
-		    req->FileInfoClass, req->VolatileFileId);
+		    req->FileInfoClass, id);
 
 	switch (req->FileInfoClass) {
 	case FILE_STANDARD_INFORMATION:
@@ -8159,13 +8162,6 @@ static int smb2_get_info_file(struct ksmbd_work *work,
 	unsigned int fixed_len, req_output_len;
 	u64 id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 
-	if (test_share_config_flag(work->tcon->share_conf,
-				   KSMBD_SHARE_FLAG_PIPE)) {
-		/* smb2 info file called for pipe */
-		rc = smb2_get_info_file_pipe(work->sess, req, rsp);
-		goto iov_pin_out;
-	}
-
 	if (work->next_smb2_rcv_hdr_off &&
 	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
 		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
@@ -8175,6 +8171,13 @@ static int smb2_get_info_file(struct ksmbd_work *work,
 	} else {
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
+	}
+
+	if (test_share_config_flag(work->tcon->share_conf,
+				   KSMBD_SHARE_FLAG_PIPE)) {
+		/* smb2 info file called for pipe */
+		rc = smb2_get_info_file_pipe(work->sess, id, req, rsp);
+		goto iov_pin_out;
 	}
 
 	fp = ksmbd_lookup_fd_slow(work, id, pid);
@@ -8785,7 +8788,24 @@ static noinline int smb2_close_pipe(struct ksmbd_work *work)
 
 	WORK_BUFFERS(work, req, rsp);
 
-	id = req->VolatileFileId;
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
+		if (!has_file_id(work->compound_fid)) {
+			rsp->hdr.Status = STATUS_FILE_CLOSED;
+			smb2_set_err_rsp(work);
+			return -EBADF;
+		}
+		id = work->compound_fid;
+		work->compound_fid = KSMBD_NO_FID;
+		work->compound_pfid = KSMBD_NO_FID;
+	} else {
+		id = req->VolatileFileId;
+		if (!has_file_id(id)) {
+			rsp->hdr.Status = STATUS_FILE_CLOSED;
+			smb2_set_err_rsp(work);
+			return -EBADF;
+		}
+	}
 	ksmbd_session_rpc_close(work->sess, id);
 
 	rsp->StructureSize = cpu_to_le16(60);
@@ -9725,7 +9745,11 @@ static noinline int smb2_read_pipe(struct ksmbd_work *work)
 
 	WORK_BUFFERS(work, req, rsp);
 
-	id = req->VolatileFileId;
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId))
+		id = work->compound_fid;
+	else
+		id = req->VolatileFileId;
 
 	lockdep_assert_not_held(&work->sess->rpc_lock);
 	down_read(&work->sess->rpc_lock);
@@ -10127,30 +10151,24 @@ int smb2_read(struct ksmbd_work *work)
 
 	ksmbd_debug(SMB, "Received smb2 read request\n");
 
+	WORK_BUFFERS(work, req, rsp);
+
+	if (smb2_compound_has_failed(work, &rsp->hdr))
+		return -EACCES;
+
 	if (test_share_config_flag(work->tcon->share_conf,
 				   KSMBD_SHARE_FLAG_PIPE)) {
 		ksmbd_debug(SMB, "IPC pipe read request\n");
 		return smb2_read_pipe(work);
 	}
 
-	if (work->next_smb2_rcv_hdr_off) {
-		req = ksmbd_req_buf_next(work);
-		rsp = ksmbd_resp_buf_next(work);
-		if (smb2_compound_has_failed(work, &rsp->hdr))
-			return -EACCES;
-		if (is_compound_file_id(req->VolatileFileId,
-					req->PersistentFileId)) {
-			ksmbd_debug(SMB, "Compound request set FID = %llu\n",
-				    work->compound_fid);
-			id = work->compound_fid;
-			pid = work->compound_pfid;
-		} else {
-			id = req->VolatileFileId;
-			pid = req->PersistentFileId;
-		}
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId)) {
+		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
+			    work->compound_fid);
+		id = work->compound_fid;
+		pid = work->compound_pfid;
 	} else {
-		req = smb_get_msg(work->request_buf);
-		rsp = smb_get_msg(work->response_buf);
 		id = req->VolatileFileId;
 		pid = req->PersistentFileId;
 	}
@@ -10372,7 +10390,11 @@ static noinline int smb2_write_pipe(struct ksmbd_work *work)
 	WORK_BUFFERS(work, req, rsp);
 
 	length = le32_to_cpu(req->Length);
-	id = req->VolatileFileId;
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFileId, req->PersistentFileId))
+		id = work->compound_fid;
+	else
+		id = req->VolatileFileId;
 	data_offset = le16_to_cpu(req->DataOffset);
 	req_len = smb2_current_req_len(work, &req->hdr);
 
@@ -12136,19 +12158,18 @@ out:
 	return ret;
 }
 
-static int fsctl_request_resume_key(struct ksmbd_work *work,
-				    struct smb2_ioctl_req *req,
+static int fsctl_request_resume_key(struct ksmbd_work *work, u64 id, u64 pid,
 				    struct resume_key_ioctl_rsp *key_rsp)
 {
 	struct ksmbd_file *fp;
 
-	fp = ksmbd_lookup_fd_slow(work, req->VolatileFileId, req->PersistentFileId);
+	fp = ksmbd_lookup_fd_slow(work, id, pid);
 	if (!fp)
 		return -ENOENT;
 
 	memset(key_rsp, 0, sizeof(*key_rsp));
-	key_rsp->ResumeKeyU64[0] = req->VolatileFileId;
-	key_rsp->ResumeKeyU64[1] = req->PersistentFileId;
+	key_rsp->ResumeKeyU64[0] = id;
+	key_rsp->ResumeKeyU64[1] = pid;
 	ksmbd_fd_put(work, fp);
 
 	return 0;
@@ -12323,8 +12344,8 @@ int smb2_ioctl(struct ksmbd_work *work)
 		cmpr_rsp = (struct compress_ioctl *)&rsp->Buffer[0];
 		cmpr_rsp->CompressionState = cpu_to_le16(fmt);
 		nbytes = sizeof(struct compress_ioctl);
-		rsp->PersistentFileId = req->PersistentFileId;
-		rsp->VolatileFileId = req->VolatileFileId;
+		rsp->PersistentFileId = pid;
+		rsp->VolatileFileId = id;
 		break;
 	}
 	case FSCTL_SET_COMPRESSION: {
@@ -12443,12 +12464,12 @@ int smb2_ioctl(struct ksmbd_work *work)
 			goto out;
 		}
 
-		ret = fsctl_request_resume_key(work, req,
+		ret = fsctl_request_resume_key(work, id, pid,
 					       (struct resume_key_ioctl_rsp *)&rsp->Buffer[0]);
 		if (ret < 0)
 			goto out;
-		rsp->PersistentFileId = req->PersistentFileId;
-		rsp->VolatileFileId = req->VolatileFileId;
+		rsp->PersistentFileId = pid;
+		rsp->VolatileFileId = id;
 		nbytes = sizeof(struct resume_key_ioctl_rsp);
 		break;
 	case FSCTL_SRV_COPYCHUNK:
@@ -12471,14 +12492,14 @@ int smb2_ioctl(struct ksmbd_work *work)
 		}
 
 		nbytes = sizeof(struct copychunk_ioctl_rsp);
-		rsp->VolatileFileId = req->VolatileFileId;
-		rsp->PersistentFileId = req->PersistentFileId;
+		rsp->VolatileFileId = id;
+		rsp->PersistentFileId = pid;
 		fsctl_copychunk(work,
 				(struct copychunk_ioctl_req *)buffer,
 				le32_to_cpu(req->CtlCode),
 				le32_to_cpu(req->InputCount),
-				req->VolatileFileId,
-				req->PersistentFileId,
+				id,
+				pid,
 				rsp);
 		break;
 	case FSCTL_SET_SPARSE:
@@ -12815,8 +12836,14 @@ static void smb20_oplock_break_ack(struct ksmbd_work *work)
 
 	WORK_BUFFERS(work, req, rsp);
 
-	volatile_id = req->VolatileFid;
-	persistent_id = req->PersistentFid;
+	if (work->next_smb2_rcv_hdr_off &&
+	    is_compound_file_id(req->VolatileFid, req->PersistentFid)) {
+		volatile_id = work->compound_fid;
+		persistent_id = work->compound_pfid;
+	} else {
+		volatile_id = req->VolatileFid;
+		persistent_id = req->PersistentFid;
+	}
 	req_oplevel = req->OplockLevel;
 	ksmbd_debug(OPLOCK, "v_id %llu, p_id %llu request oplock level %d\n",
 		    volatile_id, persistent_id, req_oplevel);
@@ -13081,6 +13108,9 @@ int smb2_oplock_break(struct ksmbd_work *work)
 	ksmbd_debug(SMB, "Received smb2 oplock break acknowledgment request\n");
 
 	WORK_BUFFERS(work, req, rsp);
+
+	if (smb2_compound_has_failed(work, &rsp->hdr))
+		return -EACCES;
 
 	switch (le16_to_cpu(req->StructureSize)) {
 	case OP_BREAK_STRUCT_SIZE_20:
