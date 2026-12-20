@@ -29,7 +29,6 @@
 
 #define S_DEL_PENDING			1
 #define S_DEL_ON_CLS			2
-#define S_DEL_ON_CLS_STREAM		8
 
 static unsigned int inode_hash_mask __read_mostly;
 static unsigned int inode_hash_shift __read_mostly;
@@ -440,25 +439,22 @@ void ksmbd_fd_set_delete_on_close(struct ksmbd_file *fp,
 {
 	struct ksmbd_inode *ci = fp->f_ci;
 
-	down_write(&ci->m_lock);
-	if (ksmbd_stream_fd(fp))
-		ci->m_flags |= S_DEL_ON_CLS_STREAM;
-	else
+	if (ksmbd_stream_fd(fp)) {
+		spin_lock(&fp->f_lock);
+		fp->stream_del_pending = true;
+		spin_unlock(&fp->f_lock);
+	} else {
+		down_write(&ci->m_lock);
 		ci->m_flags |= S_DEL_ON_CLS;
-	up_write(&ci->m_lock);
+		up_write(&ci->m_lock);
+	}
 }
 
 /*
- * FileDispositionInformation (SET_INFO) on a stream handle must only
- * mark the stream for deletion, not the whole file -- otherwise
- * deleting a single alternate data stream (e.g. AFP_AfpInfo) deletes
- * the entire file's data along with it.
- *
- * This is tracked on fp itself (stream_del_pending), not the shared
- * ksmbd_inode: the inode-wide S_DEL_ON_CLS_STREAM flag used by
- * ksmbd_fd_set_delete_on_close() can't record *which* stream should be
- * deleted, so if a different stream handle on the same file closed
- * first, it would delete the wrong stream.
+ * FileDispositionInformation (SET_INFO) and FILE_DELETE_ON_CLOSE on a
+ * stream handle must only mark that stream for deletion, not the whole
+ * file -- tracked per handle on fp->stream_del_pending so closing a
+ * different stream on the same inode never deletes the wrong stream.
  */
 void ksmbd_fd_set_delete_pending(struct ksmbd_file *fp)
 {
@@ -595,19 +591,6 @@ static void __ksmbd_inode_close(struct ksmbd_file *fp)
 	if (ksmbd_stream_fd(fp)) {
 		bool remove_stream_xattr = false;
 
-		down_write(&ci->m_lock);
-		if (ci->m_flags & S_DEL_ON_CLS_STREAM) {
-			ci->m_flags &= ~S_DEL_ON_CLS_STREAM;
-			remove_stream_xattr = true;
-		}
-		up_write(&ci->m_lock);
-
-		/*
-		 * Per-handle delete-pending from ksmbd_fd_set_delete_pending()
-		 * (FileDispositionInformation on this stream) -- separate from
-		 * the inode-wide flag above, which only ever meant "some
-		 * stream on this file" with no way to say which one.
-		 */
 		spin_lock(&fp->f_lock);
 		if (fp->stream_del_pending) {
 			fp->stream_del_pending = false;
@@ -1008,26 +991,31 @@ bool ksmbd_close_disconnected_durable_delete_on_close(struct dentry *dentry)
 		return false;
 
 	down_write(&ci->m_lock);
-	if (ci->m_flags & (S_DEL_ON_CLS | S_DEL_ON_CLS_STREAM | S_DEL_PENDING)) {
-		list_for_each_entry_safe(fp, tmp, &ci->m_fp_list, node) {
-			if (fp->conn || !fp->is_durable ||
-			    fp->f_state != FP_INITED)
-				continue;
+	list_for_each_entry_safe(fp, tmp, &ci->m_fp_list, node) {
+		bool del_on_close = !!(ci->m_flags & (S_DEL_ON_CLS | S_DEL_PENDING));
 
-			/*
-			 * Claim the close before unlinking fp from m_fp_list.
-			 * refcount == 1 means only the durable lifetime ref is
-			 * left. Add a transient ref so final close can drop both.
-			 */
-			write_lock(&global_ft.lock);
-			if (atomic_read(&fp->refcount) == 1) {
-				atomic_inc(&fp->refcount);
-				__ksmbd_remove_durable_fd(fp);
-				ksmbd_mark_fp_closed(fp);
-				list_move_tail(&fp->node, &dispose);
-			}
-			write_unlock(&global_ft.lock);
+		if (!del_on_close) {
+			spin_lock(&fp->f_lock);
+			del_on_close = fp->stream_del_pending;
+			spin_unlock(&fp->f_lock);
 		}
+		if (!del_on_close || fp->conn || !fp->is_durable ||
+		    fp->f_state != FP_INITED)
+			continue;
+
+		/*
+		 * Claim the close before unlinking fp from m_fp_list.
+		 * refcount == 1 means only the durable lifetime ref is
+		 * left. Add a transient ref so final close can drop both.
+		 */
+		write_lock(&global_ft.lock);
+		if (atomic_read(&fp->refcount) == 1) {
+			atomic_inc(&fp->refcount);
+			__ksmbd_remove_durable_fd(fp);
+			ksmbd_mark_fp_closed(fp);
+			list_move_tail(&fp->node, &dispose);
+		}
+		write_unlock(&global_ft.lock);
 	}
 	up_write(&ci->m_lock);
 

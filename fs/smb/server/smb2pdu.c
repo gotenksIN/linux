@@ -3886,18 +3886,36 @@ static noinline int smb2_set_stream_name_xattr(const struct path *path,
 	fp->stream.name = xattr_stream_name;
 	fp->stream.size = xattr_stream_size;
 
+	down_write(&fp->f_ci->m_lock);
 	/* Keep the existing xattr's case for subsequent writes and removal. */
 	rc = ksmbd_vfs_casexattr_len(idmap,
 				     path->dentry,
 				     xattr_stream_name,
 				     xattr_stream_size, xattr_stream_name);
-	if (rc >= 0)
-		return 0;
+	if (rc >= 0) {
+		if (fp->cdoption == FILE_CREATE_LE) {
+			rc = -EEXIST;
+			goto out_unlock;
+		}
+		if ((fp->cdoption == FILE_SUPERSEDE_LE ||
+		     fp->cdoption == FILE_OVERWRITE_LE ||
+		     fp->cdoption == FILE_OVERWRITE_IF_LE) &&
+		    !test_tree_conn_flag(fp->tcon,
+					 KSMBD_TREE_CONN_FLAG_WRITABLE)) {
+			rc = -EACCES;
+			goto out_unlock;
+		}
+		*created = false;
+		rc = 0;
+		goto out_unlock;
+	}
 	if (rc != -ENOENT && rc != -ENODATA)
-		return rc;
+		goto out_unlock;
 
-	if (fp->cdoption == FILE_OPEN_LE) {
-		if (!strcmp(stream_name, "AFP_AfpInfo") &&
+	if (fp->cdoption == FILE_OPEN_LE ||
+	    fp->cdoption == FILE_OVERWRITE_LE) {
+		if (fp->cdoption == FILE_OPEN_LE &&
+		    !strcmp(stream_name, "AFP_AfpInfo") &&
 		    test_share_config_flag(fp->tcon->share_conf,
 					   KSMBD_SHARE_FLAG_TIME_MACHINE) &&
 		    test_tree_conn_flag(fp->tcon, KSMBD_TREE_CONN_FLAG_WRITABLE)) {
@@ -3921,21 +3939,31 @@ static noinline int smb2_set_stream_name_xattr(const struct path *path,
 			rc = ksmbd_vfs_setxattr(idmap, path, xattr_stream_name,
 						(void *)afpinfo_empty,
 						sizeof(afpinfo_empty), 0, false);
-			return rc < 0 ? rc : 0;
+			rc = rc < 0 ? rc : 0;
+			goto out_unlock;
 		}
 		ksmbd_debug(SMB, "XATTR stream name lookup failed: %d\n", rc);
-		return -EBADF;
+		rc = -EBADF;
+		goto out_unlock;
 	}
 
-	if (!test_tree_conn_flag(fp->tcon, KSMBD_TREE_CONN_FLAG_WRITABLE))
-		return -EACCES;
+	if (!test_tree_conn_flag(fp->tcon, KSMBD_TREE_CONN_FLAG_WRITABLE)) {
+		rc = -EACCES;
+		goto out_unlock;
+	}
 
-	rc = ksmbd_vfs_setxattr(idmap, path, xattr_stream_name, NULL, 0, 0, false);
-	if (rc < 0)
+	rc = ksmbd_vfs_setxattr(idmap, path, xattr_stream_name, NULL, 0,
+				fp->cdoption == FILE_CREATE_LE ? XATTR_CREATE : 0,
+				false);
+	if (rc < 0) {
 		pr_err("Failed to store XATTR stream name :%d\n", rc);
-	else
-		*created = true;
-	return 0;
+		goto out_unlock;
+	}
+	*created = true;
+	rc = 0;
+out_unlock:
+	up_write(&fp->f_ci->m_lock);
+	return rc;
 }
 
 /*
@@ -3947,10 +3975,14 @@ static noinline int smb2_set_stream_name_xattr(const struct path *path,
  */
 static loff_t ksmbd_stream_eof(struct ksmbd_file *fp)
 {
-	ssize_t slen = ksmbd_vfs_casexattr_len(file_mnt_idmap(fp->filp),
-					       fp->filp->f_path.dentry,
-					       fp->stream.name,
-					       fp->stream.size, NULL);
+	ssize_t slen;
+
+	down_read(&fp->f_ci->m_lock);
+	slen = ksmbd_vfs_casexattr_len(file_mnt_idmap(fp->filp),
+				       fp->filp->f_path.dentry,
+				       fp->stream.name,
+				       fp->stream.size, NULL);
+	up_read(&fp->f_ci->m_lock);
 	return slen < 0 ? 0 : (loff_t)slen;
 }
 
@@ -4624,10 +4656,12 @@ static int smb2_app_instance_stream_matches(struct ksmbd_file *fp,
 	if (rc)
 		return rc;
 
+	down_read(&fp->f_ci->m_lock);
 	*matches = fp->stream.name && fp->stream.size >= 0 &&
 		   (size_t)fp->stream.size == xattr_stream_size &&
 		   !strncasecmp(fp->stream.name, xattr_stream_name,
 				xattr_stream_size);
+	up_read(&fp->f_ci->m_lock);
 	kfree(xattr_stream_name);
 	return 0;
 }
@@ -5525,7 +5559,15 @@ resolve_path:
 						&stream_created);
 		if (rc)
 			goto err_out;
-		file_info = FILE_CREATED;
+		if (stream_created)
+			file_info = FILE_CREATED;
+		else if (req->CreateDisposition == FILE_SUPERSEDE_LE)
+			file_info = FILE_SUPERSEDED;
+		else if (req->CreateDisposition == FILE_OVERWRITE_LE ||
+			 req->CreateDisposition == FILE_OVERWRITE_IF_LE)
+			file_info = FILE_OVERWRITTEN;
+		else
+			file_info = FILE_OPENED;
 	}
 
 	fp->attrib_only = !(req->DesiredAccess & ~(FILE_READ_ATTRIBUTES_LE |
@@ -5616,11 +5658,6 @@ resolve_path:
 			goto err_out;
 	}
 
-	if (req->CreateOptions & FILE_DELETE_ON_CLOSE_LE) {
-		smb_break_all_levII_oplock_for_delete(work, fp);
-		ksmbd_fd_set_delete_on_close(fp, file_info);
-	}
-
 	if (need_truncate) {
 		if (file_present &&
 		    (file_info == FILE_SUPERSEDED ||
@@ -5707,6 +5744,16 @@ resolve_path:
 					maximal_access = 0;
 			}
 		}
+	}
+
+	if (stream_name && !stream_created &&
+	    (file_info == FILE_SUPERSEDED || file_info == FILE_OVERWRITTEN)) {
+		down_read(&fp->f_ci->m_lock);
+		rc = ksmbd_vfs_setxattr(idmap, &path, fp->stream.name,
+					NULL, 0, 0, false);
+		up_read(&fp->f_ci->m_lock);
+		if (rc < 0)
+			goto err_out;
 	}
 
 	if (req->CreateContextsOffset) {
@@ -5797,6 +5844,9 @@ resolve_path:
 	rc = ksmbd_vfs_getattr(&path, &stat);
 	if (rc)
 		goto err_out;
+
+	if (req->CreateOptions & FILE_DELETE_ON_CLOSE_LE)
+		smb_break_all_levII_oplock_for_delete(work, fp);
 
 	if (stat.result_mask & STATX_BTIME)
 		fp->create_time = ksmbd_UnixTimeToNT(stat.btime);
@@ -6113,6 +6163,9 @@ err_out2:
 		}
 		if (!rc)
 			rc = ksmbd_iov_pin_rsp(work, (void *)rsp, iov_len);
+		if (!rc && !dh_info.replay && !dh_info.reconnected &&
+		    (req->CreateOptions & FILE_DELETE_ON_CLOSE_LE))
+			ksmbd_fd_set_delete_on_close(fp, file_info);
 	}
 	if (rc) {
 		if (rc == -EINVAL)
@@ -7891,6 +7944,7 @@ static char *smb2_get_normalized_stream_name(struct ksmbd_file *fp)
 	if (!ksmbd_stream_fd(fp))
 		return NULL;
 
+	down_read(&fp->f_ci->m_lock);
 	xattr_list_len = ksmbd_vfs_listxattr(fp->filp->f_path.dentry,
 					     &xattr_list);
 	if (xattr_list_len <= 0)
@@ -7912,6 +7966,7 @@ static char *smb2_get_normalized_stream_name(struct ksmbd_file *fp)
 		break;
 	}
 out:
+	up_read(&fp->f_ci->m_lock);
 	kvfree(xattr_list);
 	return stream_name;
 }
@@ -9290,12 +9345,15 @@ static int smb2_rename(struct ksmbd_work *work,
 		return PTR_ERR(new_name);
 
 	if (fp->is_posix_ctxt == false && strchr(new_name, ':')) {
+		const struct mnt_idmap *idmap = file_mnt_idmap(fp->filp);
 		int s_type = 0;
 		char *xattr_stream_name, *stream_name = NULL;
-		char *stream_buf = NULL;
+		char *existing_name = NULL, *stream_buf = NULL;
+		char **sibling_names = NULL;
+		struct ksmbd_file *iter;
 		size_t xattr_stream_size;
-		ssize_t stream_buf_len = 0;
-		int len;
+		ssize_t stream_buf_len = 0, existing_len;
+		int len, siblings = 0, idx = 0, xattr_flags = 0;
 
 		rc = parse_stream_name(new_name, &stream_name, &s_type);
 		if (rc < 0)
@@ -9319,34 +9377,132 @@ static int smb2_rename(struct ksmbd_work *work,
 		if (rc)
 			goto out;
 
+		existing_name = kstrdup(xattr_stream_name, KSMBD_DEFAULT_GFP);
+		if (!existing_name) {
+			rc = -ENOMEM;
+			kfree(xattr_stream_name);
+			goto out;
+		}
+
+		down_write(&fp->f_ci->m_lock);
+
 		/* A handle opened without a stream has no source to copy. */
 		if (ksmbd_stream_fd(fp)) {
-			if (!strcasecmp(xattr_stream_name, fp->stream.name)) {
-				kfree(xattr_stream_name);
-				goto out;
+			if (!strcasecmp(xattr_stream_name, fp->stream.name))
+				goto out_stream_unlock;
+
+			existing_len = ksmbd_vfs_casexattr_len(idmap,
+							       fp->filp->f_path.dentry,
+							       existing_name,
+							       xattr_stream_size,
+							       existing_name);
+			if (existing_len >= 0 && !file_info->ReplaceIfExists) {
+				rc = -EEXIST;
+				goto out_stream_unlock;
+			}
+			if (existing_len < 0 && !file_info->ReplaceIfExists)
+				xattr_flags = XATTR_CREATE;
+
+			list_for_each_entry(iter, &fp->f_ci->m_fp_list, node) {
+				if (iter != fp && ksmbd_stream_fd(iter) &&
+				    !strcasecmp(iter->stream.name,
+						fp->stream.name))
+					siblings++;
+			}
+			if (siblings) {
+				sibling_names = kcalloc(siblings,
+							sizeof(*sibling_names),
+							KSMBD_DEFAULT_GFP);
+				if (!sibling_names) {
+					rc = -ENOMEM;
+					goto out_stream_unlock;
+				}
+				for (idx = 0; idx < siblings; idx++) {
+					sibling_names[idx] =
+						kstrdup(xattr_stream_name,
+							KSMBD_DEFAULT_GFP);
+					if (!sibling_names[idx]) {
+						rc = -ENOMEM;
+						goto out_stream_unlock;
+					}
+				}
 			}
 
-			stream_buf_len = ksmbd_vfs_getcasexattr(file_mnt_idmap(fp->filp),
+			stream_buf_len = ksmbd_vfs_getcasexattr(idmap,
 								fp->filp->f_path.dentry,
 								fp->stream.name,
 								fp->stream.size,
 								&stream_buf);
 			if (stream_buf_len < 0) {
 				rc = stream_buf_len;
-				kfree(xattr_stream_name);
-				goto out;
+				goto out_stream_unlock;
+			}
+		} else {
+			existing_len = -ENOENT;
+			if (!file_info->ReplaceIfExists)
+				xattr_flags = XATTR_CREATE;
+		}
+
+		rc = ksmbd_vfs_setxattr(idmap,
+					&fp->filp->f_path,
+					xattr_stream_name,
+					stream_buf, stream_buf_len,
+					xattr_flags, true);
+		kfree(stream_buf);
+		if (rc < 0) {
+			pr_err("failed to store stream name in xattr: %d\n",
+			       rc);
+			goto out_stream_unlock;
+		}
+
+		if (existing_len >= 0 &&
+		    strcmp(existing_name, xattr_stream_name)) {
+			rc = ksmbd_vfs_remove_xattr(idmap, &fp->filp->f_path,
+						    existing_name, true);
+			if (rc < 0) {
+				ksmbd_vfs_remove_xattr(idmap, &fp->filp->f_path,
+						       xattr_stream_name, true);
+				goto out_stream_unlock;
 			}
 		}
 
-		rc = ksmbd_vfs_setxattr(file_mnt_idmap(fp->filp),
-					&fp->filp->f_path,
-					xattr_stream_name,
-					stream_buf, stream_buf_len, 0, true);
-		kfree(stream_buf);
-		if (rc < 0)
-			pr_err("failed to store stream name in xattr: %d\n",
-			       rc);
+		if (ksmbd_stream_fd(fp)) {
+			char *old_stream_name = fp->stream.name;
 
+			rc = ksmbd_vfs_remove_xattr(idmap,
+						    &fp->filp->f_path,
+						    old_stream_name, true);
+			if (rc < 0) {
+				pr_err("failed to remove old stream xattr: %d\n",
+				       rc);
+				goto out_stream_unlock;
+			}
+
+			idx = 0;
+			list_for_each_entry(iter, &fp->f_ci->m_fp_list, node) {
+				if (iter != fp && ksmbd_stream_fd(iter) &&
+				    !strcasecmp(iter->stream.name,
+						old_stream_name)) {
+					kfree(iter->stream.name);
+					iter->stream.name = sibling_names[idx];
+					iter->stream.size = xattr_stream_size;
+					sibling_names[idx++] = NULL;
+				}
+			}
+			fp->stream.name = xattr_stream_name;
+			fp->stream.size = xattr_stream_size;
+			xattr_stream_name = NULL;
+			kfree(old_stream_name);
+		}
+
+out_stream_unlock:
+		up_write(&fp->f_ci->m_lock);
+		if (sibling_names) {
+			for (idx = 0; idx < siblings; idx++)
+				kfree(sibling_names[idx]);
+			kfree(sibling_names);
+		}
+		kfree(existing_name);
 		kfree(xattr_stream_name);
 		goto out;
 	}

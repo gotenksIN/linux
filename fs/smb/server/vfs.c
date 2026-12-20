@@ -261,9 +261,13 @@ static int ksmbd_vfs_stream_read(struct ksmbd_file *fp, char *buf, loff_t *pos,
 	ssize_t v_len;
 	char *stream_buf = NULL;
 
+	if (*pos < 0)
+		return -EINVAL;
+
 	ksmbd_debug(VFS, "read stream data pos : %llu, count : %zd\n",
 		    *pos, count);
 
+	down_read(&fp->f_ci->m_lock);
 	saved_cred = override_creds(fp->filp->f_cred);
 	v_len = ksmbd_vfs_getcasexattr(file_mnt_idmap(fp->filp),
 				       fp->filp->f_path.dentry,
@@ -271,6 +275,7 @@ static int ksmbd_vfs_stream_read(struct ksmbd_file *fp, char *buf, loff_t *pos,
 				       fp->stream.size,
 				       &stream_buf);
 	revert_creds(saved_cred);
+	up_read(&fp->f_ci->m_lock);
 	if ((int)v_len <= 0)
 		return (int)v_len;
 
@@ -420,6 +425,7 @@ static int ksmbd_vfs_stream_write(struct ksmbd_file *fp, char *buf, loff_t *pos,
 		return -EFBIG;
 	write_end = *pos + count;
 
+	down_read(&fp->f_ci->m_lock);
 	saved_cred = override_creds(fp->filp->f_cred);
 	v_len = ksmbd_vfs_getcasexattr(idmap,
 				       fp->filp->f_path.dentry,
@@ -458,6 +464,7 @@ static int ksmbd_vfs_stream_write(struct ksmbd_file *fp, char *buf, loff_t *pos,
 				 true);
 out_revert:
 	revert_creds(saved_cred);
+	up_read(&fp->f_ci->m_lock);
 	if (err < 0)
 		goto out;
 	else
@@ -490,6 +497,7 @@ int ksmbd_vfs_stream_truncate(struct ksmbd_file *fp, loff_t newsize)
 	if (newsize > XATTR_SIZE_MAX)
 		return -EFBIG;
 
+	down_read(&fp->f_ci->m_lock);
 	saved_cred = override_creds(fp->filp->f_cred);
 	v_len = ksmbd_vfs_getcasexattr(idmap, fp->filp->f_path.dentry,
 				       fp->stream.name, fp->stream.size,
@@ -521,6 +529,7 @@ int ksmbd_vfs_stream_truncate(struct ksmbd_file *fp, loff_t newsize)
 out:
 	kvfree(stream_buf);
 	revert_creds(saved_cred);
+	up_read(&fp->f_ci->m_lock);
 	return err;
 }
 
@@ -2189,12 +2198,14 @@ int ksmbd_vfs_copy_file_ranges(struct ksmbd_work *work,
 	if (ksmbd_stream_fd(src_fp)) {
 		const struct cred *saved_cred;
 
+		down_read(&src_fp->f_ci->m_lock);
 		saved_cred = override_creds(src_fp->filp->f_cred);
 		src_file_size = ksmbd_vfs_casexattr_len(
 				file_mnt_idmap(src_fp->filp),
 				src_fp->filp->f_path.dentry,
 				src_fp->stream.name, src_fp->stream.size, NULL);
 		revert_creds(saved_cred);
+		up_read(&src_fp->f_ci->m_lock);
 		if (src_file_size < 0)
 			return src_file_size;
 	} else {
