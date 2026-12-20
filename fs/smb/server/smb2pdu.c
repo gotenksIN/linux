@@ -660,7 +660,7 @@ static void init_chained_smb2_rsp(struct ksmbd_work *work)
 		    work->next_smb2_rsp_hdr_off);
 
 	rsp_hdr = ksmbd_resp_buf_next(work);
-	work->async_credits_granted = false;
+	work->async_pending_sent = false;
 
 	if (!(rcv_hdr->Flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
 		ksmbd_debug(SMB, "related flag should be set\n");
@@ -1256,6 +1256,25 @@ int setup_async_work(struct ksmbd_work *work, void (*fn)(void **), void **arg)
 	struct ksmbd_conn *conn = work->conn;
 	int id;
 
+	if (work->asynchronous && work->async_id) {
+		void **old_argv;
+
+		spin_lock(&conn->request_lock);
+		if (ksmbd_conn_exiting(conn) || ksmbd_conn_releasing(conn)) {
+			spin_unlock(&conn->request_lock);
+			return -ESHUTDOWN;
+		}
+		work->cancel_fn = fn;
+		old_argv = work->cancel_argv;
+		work->cancel_argv = arg;
+		if (list_empty(&work->async_request_entry))
+			list_add_tail(&work->async_request_entry,
+				      &conn->async_requests);
+		spin_unlock(&conn->request_lock);
+		kfree(old_argv);
+		return 0;
+	}
+
 	id = ksmbd_acquire_async_msg_id(&conn->async_ida);
 	if (id < 0) {
 		pr_err("Failed to alloc async message id\n");
@@ -1272,6 +1291,20 @@ int setup_async_work(struct ksmbd_work *work, void (*fn)(void **), void **arg)
 		    work->async_id);
 
 	return 0;
+}
+
+static void clear_async_cancel_fn(struct ksmbd_work *work)
+{
+	struct ksmbd_conn *conn = work->conn;
+	void **argv;
+
+	spin_lock(&conn->request_lock);
+	work->cancel_fn = NULL;
+	argv = work->cancel_argv;
+	work->cancel_argv = NULL;
+	spin_unlock(&conn->request_lock);
+
+	kfree(argv);
 }
 
 void release_async_work(struct ksmbd_work *work)
@@ -1354,7 +1387,7 @@ out:
 	return err;
 }
 
-static void smb2_send_interim_compound_prefix(struct ksmbd_work *work)
+static int smb2_send_interim_compound_prefix(struct ksmbd_work *work)
 {
 	struct smb2_hdr *req_hdr;
 	struct smb2_hdr *rsp_hdr;
@@ -1364,12 +1397,12 @@ static void smb2_send_interim_compound_prefix(struct ksmbd_work *work)
 	    !work->next_smb2_rsp_hdr_off ||
 	    work->curr_smb2_rsp_hdr_off == work->next_smb2_rsp_hdr_off ||
 	    !work->iov_idx)
-		return;
+		return 0;
 
 	req_hdr = ksmbd_req_buf_next(work);
 	/* Detach only the final async command from the completed prefix. */
 	if (req_hdr->NextCommand)
-		return;
+		return 0;
 
 	/*
 	 * The responses before the async command are sent as a standalone
@@ -1382,14 +1415,37 @@ static void smb2_send_interim_compound_prefix(struct ksmbd_work *work)
 		rsp_hdr->CreditRequest = cpu_to_le16(work->credits_granted);
 		work->credits_granted = 0;
 	}
-	if ((rsp_hdr->Flags & SMB2_FLAGS_SIGNED) && work->sess &&
-	    work->conn->ops->set_sign_rsp)
-		work->conn->ops->set_sign_rsp(work);
+	if ((rsp_hdr->Flags & SMB2_FLAGS_SIGNED) &&
+	    work->conn->ops->set_sign_rsp) {
+		u64 prefix_sid = le64_to_cpu(rsp_hdr->SessionId);
+
+		if (work->sess && work->sess->id == prefix_sid) {
+			work->conn->ops->set_sign_rsp(work);
+		} else {
+			struct ksmbd_session *prefix_sess;
+			struct ksmbd_session *saved_sess;
+
+			prefix_sess = ksmbd_session_lookup_all_states(work->conn,
+								      prefix_sid);
+			if (!prefix_sess) {
+				ksmbd_conn_abort(work->conn);
+				return -ENOENT;
+			}
+			saved_sess = work->sess;
+			work->sess = prefix_sess;
+			work->conn->ops->set_sign_rsp(work);
+			work->sess = saved_sess;
+			ksmbd_user_session_put(prefix_sess);
+		}
+	}
 
 	err = smb2_send_interim_prefix_work(work);
-	if (err)
+	if (err) {
 		ksmbd_debug(SMB, "failed to send compound interim prefix: %d\n",
 			    err);
+		ksmbd_conn_abort(work->conn);
+		return err;
+	}
 
 	work->iov_idx = 0;
 	work->iov_cnt = 0;
@@ -1398,43 +1454,59 @@ static void smb2_send_interim_compound_prefix(struct ksmbd_work *work)
 
 	rsp_hdr = ksmbd_resp_buf_next(work);
 	rsp_hdr->Flags &= ~SMB2_FLAGS_RELATED_OPERATIONS;
+	return 0;
 }
 
 void smb2_send_interim_resp(struct ksmbd_work *work, __le32 status)
 {
 	struct smb2_hdr *rsp_hdr;
-	struct ksmbd_work *in_work = ksmbd_alloc_work_struct();
+	struct ksmbd_work *in_work;
 	u16 command;
+	int err;
 
-	if (!in_work)
+	if (status == STATUS_PENDING && work->async_pending_sent)
 		return;
+
+	in_work = ksmbd_alloc_work_struct();
+	if (!in_work) {
+		if (status == STATUS_PENDING) {
+			ksmbd_conn_abort(work->conn);
+			work->send_no_response = 1;
+		}
+		return;
+	}
 
 	if (allocate_interim_rsp_buf(in_work)) {
 		pr_err("smb_allocate_rsp_buf failed!\n");
 		ksmbd_free_work_struct(in_work);
+		if (status == STATUS_PENDING) {
+			ksmbd_conn_abort(work->conn);
+			work->send_no_response = 1;
+		}
 		return;
 	}
 
 	if (status == STATUS_PENDING) {
 		struct ksmbd_conn *conn = work->conn;
 
-		smb2_send_interim_compound_prefix(work);
-		if (!work->async_credits_granted && conn->ops->set_rsp_credits) {
+		if (smb2_send_interim_compound_prefix(work)) {
+			ksmbd_free_work_struct(in_work);
+			work->send_no_response = 1;
+			return;
+		}
+		if (conn->ops->set_rsp_credits) {
 			int rc;
 
 			spin_lock(&conn->credits_lock);
 			rc = conn->ops->set_rsp_credits(work);
 			spin_unlock(&conn->credits_lock);
-			if (!rc) {
-				if (work->credits_granted) {
-					struct smb2_hdr *hdr =
-						ksmbd_resp_buf_next(work);
+			if (!rc && work->credits_granted) {
+				struct smb2_hdr *hdr =
+					ksmbd_resp_buf_next(work);
 
-					hdr->CreditRequest =
-						cpu_to_le16(work->credits_granted);
-					work->credits_granted = 0;
-				}
-				work->async_credits_granted = true;
+				hdr->CreditRequest =
+					cpu_to_le16(work->credits_granted);
+				work->credits_granted = 0;
 			}
 		}
 	}
@@ -1472,8 +1544,16 @@ void smb2_send_interim_resp(struct ksmbd_work *work, __le32 status)
 		in_work->sess = NULL;
 	}
 
-	if (smb2_send_interim_work(in_work, work, true))
-		ksmbd_debug(SMB, "failed to send interim response\n");
+	err = smb2_send_interim_work(in_work, work, true);
+	if (err) {
+		ksmbd_debug(SMB, "failed to send interim response: %d\n", err);
+		if (status == STATUS_PENDING) {
+			ksmbd_conn_abort(work->conn);
+			work->send_no_response = 1;
+		}
+	}
+	if (status == STATUS_PENDING)
+		work->async_pending_sent = true;
 	ksmbd_free_work_struct(in_work);
 }
 
@@ -9925,7 +10005,7 @@ int smb2_read(struct ksmbd_work *work)
 	ssize_t nbytes = 0, remain_bytes = 0;
 	int err = 0;
 	int rdma_transform_len = 0;
-	bool is_rdma_channel = false, async_interim = false;
+	bool is_rdma_channel = false;
 	unsigned int max_read_size = conn->vals->max_read_size;
 	unsigned int id = KSMBD_NO_FID, pid = KSMBD_NO_FID;
 	void *aux_payload_buf;
@@ -10020,7 +10100,6 @@ int smb2_read(struct ksmbd_work *work)
 		if (err)
 			goto out;
 		smb2_send_interim_resp(work, STATUS_PENDING);
-		async_interim = true;
 	}
 
 	offset = le64_to_cpu(req->Offset);
@@ -10067,8 +10146,6 @@ int smb2_read(struct ksmbd_work *work)
 		kvfree(aux_payload_buf);
 		rsp->hdr.Status = STATUS_END_OF_FILE;
 		smb2_set_err_rsp(work);
-		if (async_interim)
-			release_async_work(work);
 		ksmbd_fd_put(work, fp);
 		return -ENODATA;
 	}
@@ -10123,8 +10200,6 @@ int smb2_read(struct ksmbd_work *work)
 		kvfree(aux_payload_buf);
 		goto out;
 	}
-	if (async_interim)
-		release_async_work(work);
 	/*
 	 * RDMA responses are transferred through channel buffers and encrypted
 	 * responses use the encryption transform, so only normal SMB transport
@@ -10138,8 +10213,6 @@ int smb2_read(struct ksmbd_work *work)
 	return 0;
 
 out:
-	if (async_interim)
-		release_async_work(work);
 	if (err) {
 		if (err == -EISDIR)
 			rsp->hdr.Status = STATUS_INVALID_DEVICE_REQUEST;
@@ -10346,7 +10419,6 @@ int smb2_write(struct ksmbd_work *work)
 	char *data_buf;
 	bool writethrough = false, is_rdma_channel = false;
 	bool append_write;
-	bool async_interim = false;
 	bool chseq_err = false;
 	int err = 0;
 	unsigned int max_write_size = work->conn->vals->max_write_size;
@@ -10496,7 +10568,6 @@ int smb2_write(struct ksmbd_work *work)
 		if (err)
 			goto out;
 		smb2_send_interim_resp(work, STATUS_PENDING);
-		async_interim = true;
 	}
 
 	if (length > max_write_size) {
@@ -10555,15 +10626,10 @@ int smb2_write(struct ksmbd_work *work)
 	err = ksmbd_iov_pin_rsp(work, rsp, offsetof(struct smb2_write_rsp, Buffer));
 	if (err)
 		goto out;
-	if (async_interim)
-		release_async_work(work);
 	ksmbd_fd_put(work, fp);
 	return 0;
 
 out:
-	if (async_interim)
-		release_async_work(work);
-
 	if (err == -EAGAIN && !chseq_err)
 		rsp->hdr.Status = STATUS_FILE_LOCK_CONFLICT;
 	else if (err == -ENOSPC || err == -EFBIG)
@@ -10883,6 +10949,12 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 			break;
 
 		if (!async) {
+			struct smb2_hdr *req_hdr = ksmbd_req_buf_next(work);
+
+			if (req_hdr->NextCommand) {
+				rsp->hdr.Status = STATUS_INTERNAL_ERROR;
+				return -EIO;
+			}
 			if (READ_ONCE(work->state) == KSMBD_WORK_CANCELLED) {
 				rsp->hdr.Status = STATUS_CANCELLED;
 				return -ECANCELED;
@@ -10899,7 +10971,10 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 			async = true;
 
 			if (READ_ONCE(work->state) == KSMBD_WORK_CANCELLED) {
-				release_async_work(work);
+				if (!work->async_pending_sent)
+					release_async_work(work);
+				else
+					clear_async_cancel_fn(work);
 				rsp->hdr.Status = STATUS_CANCELLED;
 				return -ECANCELED;
 			}
@@ -10907,7 +10982,10 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 			read_lock(&work->sess->file_table.lock);
 			if (fp->f_state != FP_INITED) {
 				read_unlock(&work->sess->file_table.lock);
-				release_async_work(work);
+				if (!work->async_pending_sent)
+					release_async_work(work);
+				else
+					clear_async_cancel_fn(work);
 				return -ENOENT;
 			}
 			spin_lock(&fp->f_lock);
@@ -10929,13 +11007,12 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 				rsp->hdr.Status = STATUS_CANCELLED;
 				smb2_send_interim_resp(work, STATUS_CANCELLED);
 				work->send_no_response = 1;
-				ret = -ECANCELED;
-			} else {
-				rsp->hdr.Status = STATUS_RANGE_NOT_LOCKED;
-				ret = -EIO;
+				release_async_work(work);
+				return -ECANCELED;
 			}
-			release_async_work(work);
-			return ret;
+			clear_async_cancel_fn(work);
+			rsp->hdr.Status = STATUS_RANGE_NOT_LOCKED;
+			return -EIO;
 		}
 	}
 
@@ -10946,18 +11023,20 @@ static int smb2_virtual_lock_wait(struct ksmbd_work *work,
 		list_del_init(&work->fp_entry);
 		cancelled = READ_ONCE(work->state) != KSMBD_WORK_ACTIVE;
 		spin_unlock(&fp->f_lock);
-		release_async_work(work);
 		if (cancelled) {
 			ksmbd_file_lock_remove(smb_lock);
 			if (work->state == KSMBD_WORK_CANCELLED) {
 				rsp->hdr.Status = STATUS_CANCELLED;
 				smb2_send_interim_resp(work, STATUS_CANCELLED);
 				work->send_no_response = 1;
+				release_async_work(work);
 				return -ECANCELED;
 			}
+			clear_async_cancel_fn(work);
 			rsp->hdr.Status = STATUS_RANGE_NOT_LOCKED;
 			return -EIO;
 		}
+		clear_async_cancel_fn(work);
 	}
 
 	return ret;
@@ -11227,6 +11306,19 @@ skip:
 				ksmbd_debug(SMB,
 					    "would have to wait for getting lock\n");
 
+				if (req->hdr.NextCommand) {
+					rsp->hdr.Status = STATUS_INTERNAL_ERROR;
+					err = -EIO;
+					if (smb_lock->virtual_lock) {
+						ksmbd_vfs_posix_lock_unblock(flock);
+						locks_wake_up(flock);
+						goto out;
+					}
+					smb2_free_blocked_lock(flock);
+					kfree(smb_lock);
+					goto out;
+				}
+
 				argv = kmalloc(sizeof(void *), KSMBD_DEFAULT_GFP);
 				if (!argv) {
 					err = -ENOMEM;
@@ -11258,7 +11350,10 @@ skip:
 				}
 				if (READ_ONCE(work->state) ==
 				    KSMBD_WORK_CANCELLED) {
-					release_async_work(work);
+					if (!work->async_pending_sent)
+						release_async_work(work);
+					else
+						clear_async_cancel_fn(work);
 					rsp->hdr.Status = STATUS_CANCELLED;
 					err = -ECANCELED;
 					if (smb_lock->virtual_lock) {
@@ -11300,7 +11395,7 @@ skip:
 					goto out;
 				}
 
-				release_async_work(work);
+				clear_async_cancel_fn(work);
 
 				if (work->state == KSMBD_WORK_ACTIVE)
 					goto retry;

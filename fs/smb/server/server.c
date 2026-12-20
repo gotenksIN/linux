@@ -347,7 +347,7 @@ next_cmd:
 		 * Call smb2_set_rsp_credits() function to set number of credits
 		 * granted in hdr of smb2 response.
 		 */
-		if (conn->ops->set_rsp_credits && !work->async_credits_granted) {
+		if (conn->ops->set_rsp_credits && !work->async_pending_sent) {
 			if (msg_verified) {
 				spin_lock(&conn->credits_lock);
 				rc = conn->ops->set_rsp_credits(work);
@@ -369,6 +369,13 @@ next_cmd:
 		}
 
 		smb2_complete_request_open(work);
+
+		if (work->async_pending_sent && !work->send_no_response) {
+			struct smb2_hdr *rsp_hdr = ksmbd_resp_buf_next(work);
+
+			rsp_hdr->Flags |= SMB2_FLAGS_ASYNC_COMMAND;
+			rsp_hdr->Id.AsyncId = cpu_to_le64(work->async_id);
+		}
 
 		is_chained = is_chained_smb2_message(work);
 		ksmbd_sign_rsp(work, conn, command, sign_req);
