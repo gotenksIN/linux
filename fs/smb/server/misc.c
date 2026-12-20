@@ -16,55 +16,90 @@
 
 #include "mgmt/share_config.h"
 
+static bool has_later_dot(const char *s, const char *end)
+{
+	while (s < end && *s) {
+		if (*s == '.')
+			return true;
+		s++;
+	}
+	return false;
+}
+
 /**
  * match_pattern() - compare a string with a pattern which might include
- * wildcard '*' and '?'
- * TODO : implement consideration about DOS_DOT, DOS_QM and DOS_STAR
+ * wildcard '*', '?', and DOS wildcards '<', '>', '"'
  *
  * @str:	string to compare with a pattern
  * @len:	string length
- * @pattern:	pattern string which might include wildcard '*' and '?'
+ * @pattern:	pattern string
  *
- * Return:	0 if pattern matched with the string, otherwise non zero value
+ * Return:	1 if pattern matched with the string, otherwise 0
  */
 int match_pattern(const char *str, size_t len, const char *pattern)
 {
+	const char *end = str + len;
 	const char *s = str;
 	const char *p = pattern;
-	bool star = false;
+	const char *star_p = NULL;
+	const char *star_s = NULL;
+	bool star_is_dos = false;
 
-	while (*s && len) {
+	while (s < end && *s) {
 		switch (*p) {
 		case '?':
 			s++;
-			len--;
 			p++;
 			break;
 		case '*':
-			star = true;
-			str = s;
+			star_is_dos = false;
+			star_s = s;
 			if (!*++p)
 				return true;
-			pattern = p;
+			star_p = p;
 			break;
-		default:
-			if (tolower(*s) == tolower(*p)) {
-				s++;
-				len--;
+		case '<':
+			star_is_dos = true;
+			star_s = s;
+			star_p = ++p;
+			break;
+		case '>':
+			if (*s == '.') {
 				p++;
 			} else {
-				if (!star)
-					return false;
-				str++;
-				s = str;
-				p = pattern;
+				s++;
+				p++;
 			}
+			break;
+		case '"':
+			if (*s == '.') {
+				s++;
+				p++;
+				break;
+			}
+			goto backtrack;
+		default:
+			if (tolower((unsigned char)*s) ==
+			    tolower((unsigned char)*p)) {
+				s++;
+				p++;
+				break;
+			}
+backtrack:
+			if (!star_p)
+				return false;
+			if (star_is_dos && *star_s == '.' &&
+			    !has_later_dot(star_s + 1, end))
+				return false;
+			star_s++;
+			s = star_s;
+			p = star_p;
 			break;
 		}
 	}
 
-	if (*p == '*')
-		++p;
+	while (*p == '*' || *p == '<' || *p == '>' || *p == '"')
+		p++;
 	return !*p;
 }
 

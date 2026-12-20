@@ -6415,6 +6415,8 @@ static int smb2_populate_readdir_entry(struct ksmbd_conn *conn, int info_level,
 		if (d_info->hide_dot_file && d_info->name[0] == '.')
 			ffdinfo->ExtFileAttributes |= FILE_ATTRIBUTE_HIDDEN_LE;
 		memcpy(ffdinfo->FileName, conv_name, conv_len);
+		memset(ffdinfo->FileName + conv_len, 0,
+		       d_info->last_entry_off_align);
 		ffdinfo->NextEntryOffset = cpu_to_le32(next_entry_offset);
 		break;
 	}
@@ -6430,9 +6432,12 @@ static int smb2_populate_readdir_entry(struct ksmbd_conn *conn, int info_level,
 			fbdinfo->ExtFileAttributes = FILE_ATTRIBUTE_REPARSE_POINT_LE;
 		fbdinfo->ShortNameLength = 0;
 		fbdinfo->Reserved = 0;
+		memset(fbdinfo->ShortName, 0, sizeof(fbdinfo->ShortName));
 		if (d_info->hide_dot_file && d_info->name[0] == '.')
 			fbdinfo->ExtFileAttributes |= FILE_ATTRIBUTE_HIDDEN_LE;
 		memcpy(fbdinfo->FileName, conv_name, conv_len);
+		memset(fbdinfo->FileName + conv_len, 0,
+		       d_info->last_entry_off_align);
 		fbdinfo->NextEntryOffset = cpu_to_le32(next_entry_offset);
 		break;
 	}
@@ -6445,6 +6450,8 @@ static int smb2_populate_readdir_entry(struct ksmbd_conn *conn, int info_level,
 		if (d_info->hide_dot_file && d_info->name[0] == '.')
 			fdinfo->ExtFileAttributes |= FILE_ATTRIBUTE_HIDDEN_LE;
 		memcpy(fdinfo->FileName, conv_name, conv_len);
+		memset(fdinfo->FileName + conv_len, 0,
+		       d_info->last_entry_off_align);
 		fdinfo->NextEntryOffset = cpu_to_le32(next_entry_offset);
 		break;
 	}
@@ -6455,6 +6462,8 @@ static int smb2_populate_readdir_entry(struct ksmbd_conn *conn, int info_level,
 		fninfo = (struct file_names_info *)kstat;
 		fninfo->FileNameLength = cpu_to_le32(conv_len);
 		memcpy(fninfo->FileName, conv_name, conv_len);
+		memset(fninfo->FileName + conv_len, 0,
+		       d_info->last_entry_off_align);
 		fninfo->NextEntryOffset = cpu_to_le32(next_entry_offset);
 		break;
 	}
@@ -6476,6 +6485,8 @@ static int smb2_populate_readdir_entry(struct ksmbd_conn *conn, int info_level,
 		if (d_info->hide_dot_file && d_info->name[0] == '.')
 			dinfo->ExtFileAttributes |= FILE_ATTRIBUTE_HIDDEN_LE;
 		memcpy(dinfo->FileName, conv_name, conv_len);
+		memset(dinfo->FileName + conv_len, 0,
+		       d_info->last_entry_off_align);
 		dinfo->NextEntryOffset = cpu_to_le32(next_entry_offset);
 		break;
 	}
@@ -6560,11 +6571,15 @@ static int smb2_populate_readdir_entry(struct ksmbd_conn *conn, int info_level,
 				smb2_get_reparse_tag_special_file(ksmbd_kstat->kstat->mode);
 			if (fibdinfo->EaSize)
 				fibdinfo->ExtFileAttributes = FILE_ATTRIBUTE_REPARSE_POINT_LE;
+			memset(fibdinfo->ShortName, 0,
+			       sizeof(fibdinfo->ShortName));
 			fibdinfo->Reserved2 = cpu_to_le16(0);
 		}
 		if (d_info->hide_dot_file && d_info->name[0] == '.')
 			fibdinfo->ExtFileAttributes |= FILE_ATTRIBUTE_HIDDEN_LE;
 		memcpy(fibdinfo->FileName, conv_name, conv_len);
+		memset(fibdinfo->FileName + conv_len, 0,
+		       d_info->last_entry_off_align);
 		fibdinfo->NextEntryOffset = cpu_to_le32(next_entry_offset);
 		break;
 	}
@@ -7178,9 +7193,12 @@ int smb2_query_dir(struct ksmbd_work *work)
 
 	mutex_lock(&dir_fp->readdir_lock);
 
-	if (srch_flag & SMB2_REOPEN || srch_flag & SMB2_RESTART_SCANS) {
+	if (srch_flag & (SMB2_REOPEN | SMB2_RESTART_SCANS)) {
 		ksmbd_debug(SMB, "Restart directory scan\n");
 		generic_file_llseek(dir_fp->filp, 0, SEEK_SET);
+		dir_fp->dot_dotdot[0] = 0;
+		dir_fp->dot_dotdot[1] = 0;
+		dir_fp->search_started = false;
 	}
 
 	memset(&d_info, 0, sizeof(struct ksmbd_dir_info));
@@ -7233,10 +7251,13 @@ again:
 		goto again;
 	/*
 	 * req->OutputBufferLength is too small to contain even one entry.
-	 * In this case, it immediately returns OutputBufferLength 0 to client.
+	 * Per [MS-SMB2] 3.3.5.18, fail with STATUS_INFO_LENGTH_MISMATCH.
 	 */
-	if (!d_info.out_buf_len && !d_info.num_entry)
-		goto no_buf_len;
+	if (!d_info.out_buf_len && !d_info.num_entry && !d_info.data_count) {
+		rsp->hdr.Status = STATUS_INFO_LENGTH_MISMATCH;
+		rc = -ENOSPC;
+		goto err_out;
+	}
 	if (rc > 0 || rc == -ENOSPC)
 		rc = 0;
 	else if (rc)
@@ -7245,11 +7266,15 @@ again:
 	d_info.wptr = d_info.rptr;
 	d_info.out_buf_len = buffer_sz;
 	rc = process_query_dir_entries(&query_dir_private);
-	if (rc)
+	if (rc == -ENOSPC && !d_info.data_count) {
+		rsp->hdr.Status = STATUS_INFO_LENGTH_MISMATCH;
+		goto err_out;
+	}
+	if (rc && rc != -ENOSPC)
 		goto err_out;
 
-	if (!d_info.data_count && d_info.out_buf_len >= 0) {
-		if (srch_flag & SMB2_RETURN_SINGLE_ENTRY && !is_asterisk(srch_ptr)) {
+	if (!d_info.data_count) {
+		if (!dir_fp->search_started) {
 			rsp->hdr.Status = STATUS_NO_SUCH_FILE;
 		} else {
 			dir_fp->dot_dotdot[0] = dir_fp->dot_dotdot[1] = 0;
@@ -7265,7 +7290,7 @@ again:
 		if (rc)
 			goto err_out;
 	} else {
-no_buf_len:
+		dir_fp->search_started = true;
 		((FILE_DIRECTORY_INFO *)
 		((char *)rsp->Buffer + d_info.last_entry_offset))
 		->NextEntryOffset = 0;

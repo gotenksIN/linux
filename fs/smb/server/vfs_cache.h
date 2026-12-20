@@ -162,6 +162,7 @@ struct ksmbd_file {
 	struct ksmbd_readdir_data	readdir_data;
 	struct mutex			readdir_lock;
 	int				dot_dotdot[2];
+	bool				search_started;
 	unsigned int			f_state;
 	bool				reserve_lease_break;
 	bool				is_durable;
