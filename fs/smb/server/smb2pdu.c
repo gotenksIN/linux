@@ -7449,15 +7449,66 @@ static int smb2_get_info_file_pipe(struct ksmbd_session *sess, u64 id,
  *
  * Return:	0 on success, otherwise error
  */
+static int smb2_validate_ea_req_list(const char *buf, unsigned int len)
+{
+	unsigned int off = 0;
+
+	if (len < sizeof(struct smb2_ea_info_req))
+		return -EINVAL;
+
+	for (;;) {
+		const struct smb2_ea_info_req *ea_req;
+		unsigned int next, entry_len;
+
+		if (len - off < sizeof(struct smb2_ea_info_req))
+			return -EINVAL;
+		ea_req = (const struct smb2_ea_info_req *)(buf + off);
+		entry_len = offsetof(struct smb2_ea_info_req, name) +
+			    ea_req->EaNameLength;
+		if (entry_len > len - off)
+			return -EINVAL;
+		next = le32_to_cpu(ea_req->NextEntryOffset);
+		if (!next)
+			break;
+		if ((next & 3) || next < entry_len || next > len - off)
+			return -EINVAL;
+		off += next;
+	}
+
+	return 0;
+}
+
+static bool smb2_ea_req_matches(const char *buf, const char *ea_name,
+				size_t ea_name_len)
+{
+	unsigned int off = 0;
+
+	for (;;) {
+		const struct smb2_ea_info_req *ea_req =
+			(const struct smb2_ea_info_req *)(buf + off);
+		unsigned int next;
+
+		if (ea_req->EaNameLength == ea_name_len &&
+		    !strncasecmp(ea_name, ea_req->name, ea_name_len))
+			return true;
+		next = le32_to_cpu(ea_req->NextEntryOffset);
+		if (!next)
+			return false;
+		off += next;
+	}
+}
+
 static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
 		       struct smb2_query_info_req *req,
 		       struct smb2_query_info_rsp *rsp, void *rsp_org)
 {
-	struct smb2_ea_info *eainfo, *prev_eainfo;
+	struct smb2_ea_info *eainfo, *prev_eainfo = NULL;
 	char *name, *ptr, *xattr_list = NULL, *buf;
+	const char *ea_req_buf = NULL;
 	int rc, name_len, value_len, xattr_list_len, idx;
-	ssize_t buf_free_len, alignment_bytes, next_offset, rsp_data_cnt = 0;
-	struct smb2_ea_info_req *ea_req = NULL;
+	ssize_t buf_free_len, alignment_bytes = 0, prev_entry_len = 0;
+	ssize_t rsp_data_cnt = 0;
+	bool overflow = false;
 	const struct path *path;
 	const struct mnt_idmap *idmap = file_mnt_idmap(fp->filp);
 
@@ -7468,21 +7519,16 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
 	}
 
 	path = &fp->filp->f_path;
-	/* single EA entry is requested with given user.* name */
+	/* specific EA entries requested with given user.* names */
 	if (req->InputBufferLength) {
-		if (le32_to_cpu(req->InputBufferLength) <=
-		    sizeof(struct smb2_ea_info_req))
-			return -EINVAL;
+		unsigned int in_len = le32_to_cpu(req->InputBufferLength);
 
-		ea_req = (struct smb2_ea_info_req *)((char *)req +
-						     le16_to_cpu(req->InputBufferOffset));
-
-		if (le32_to_cpu(req->InputBufferLength) <
-		    offsetof(struct smb2_ea_info_req, name) +
-		    ea_req->EaNameLength)
-			return -EINVAL;
+		ea_req_buf = (char *)req + le16_to_cpu(req->InputBufferOffset);
+		rc = smb2_validate_ea_req_list(ea_req_buf, in_len);
+		if (rc)
+			return rc;
 	} else {
-		/* need to send all EAs, if no specific EA is requested*/
+		/* need to send all EAs, if no specific EA is requested */
 		if (le32_to_cpu(req->Flags) & SL_RETURN_SINGLE_ENTRY)
 			ksmbd_debug(SMB,
 				    "All EAs are requested but need to send single EA entry in rsp flags 0x%x\n",
@@ -7507,11 +7553,12 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
 	xattr_list_len = rc;
 
 	ptr = (char *)rsp->Buffer;
-	eainfo = (struct smb2_ea_info *)ptr;
-	prev_eainfo = eainfo;
 	idx = 0;
 
 	while (idx < xattr_list_len) {
+		ssize_t entry_len;
+		const char *ea_name;
+
 		name = xattr_list + idx;
 		name_len = strlen(name);
 
@@ -7523,25 +7570,20 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
 		 * still keep the framework generic, to list other attrs
 		 * in future.
 		 */
-		if (strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
+		if (name_len <= XATTR_USER_PREFIX_LEN ||
+		    strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
 			continue;
 
-		if (req->InputBufferLength &&
-		    strncmp(&name[XATTR_USER_PREFIX_LEN], ea_req->name,
-			    ea_req->EaNameLength))
+		ea_name = &name[XATTR_USER_PREFIX_LEN];
+		name_len -= XATTR_USER_PREFIX_LEN;
+
+		if (smb2_is_private_ea(ea_name, name_len))
 			continue;
 
-		if (smb2_is_private_ea(&name[XATTR_USER_PREFIX_LEN],
-				       name_len - XATTR_USER_PREFIX_LEN))
+		if (ea_req_buf &&
+		    !smb2_ea_req_matches(ea_req_buf, ea_name, name_len))
 			continue;
 
-		if (!strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
-			name_len -= XATTR_USER_PREFIX_LEN;
-
-		ptr = eainfo->name + name_len + 1;
-		buf_free_len -= (offsetof(struct smb2_ea_info, name) +
-				name_len + 1);
-		/* bailout if xattr can't fit in buf_free_len */
 		value_len = ksmbd_vfs_getxattr(idmap, path->dentry,
 					       name, &buf);
 		if (value_len <= 0) {
@@ -7550,57 +7592,58 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
 			goto out;
 		}
 
-		buf_free_len -= value_len;
-		if (buf_free_len < 0) {
+		entry_len = offsetof(struct smb2_ea_info, name) +
+			    name_len + 1 + value_len;
+		if (buf_free_len < alignment_bytes + entry_len) {
 			kfree(buf);
+			overflow = true;
 			break;
 		}
 
-		memcpy(ptr, buf, value_len);
-		kfree(buf);
+		if (prev_eainfo) {
+			if (alignment_bytes) {
+				memset(ptr, '\0', alignment_bytes);
+				ptr += alignment_bytes;
+				rsp_data_cnt += alignment_bytes;
+				buf_free_len -= alignment_bytes;
+			}
+			prev_eainfo->NextEntryOffset =
+				cpu_to_le32(prev_entry_len + alignment_bytes);
+		}
 
-		ptr += value_len;
+		eainfo = (struct smb2_ea_info *)ptr;
+		eainfo->NextEntryOffset = 0;
 		eainfo->Flags = 0;
 		eainfo->EaNameLength = name_len;
-
-		if (!strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
-			memcpy(eainfo->name, &name[XATTR_USER_PREFIX_LEN],
-			       name_len);
-		else
-			memcpy(eainfo->name, name, name_len);
-
-		eainfo->name[name_len] = '\0';
 		eainfo->EaValueLength = cpu_to_le16(value_len);
-		next_offset = offsetof(struct smb2_ea_info, name) +
-			name_len + 1 + value_len;
+		memcpy(eainfo->name, ea_name, name_len);
+		eainfo->name[name_len] = '\0';
+		memcpy(eainfo->name + name_len + 1, buf, value_len);
+		kfree(buf);
 
-		/* align next xattr entry at 4 byte bundary */
-		alignment_bytes = ((next_offset + 3) & ~3) - next_offset;
-		if (alignment_bytes) {
-			if (buf_free_len < alignment_bytes)
-				break;
-			memset(ptr, '\0', alignment_bytes);
-			ptr += alignment_bytes;
-			next_offset += alignment_bytes;
-			buf_free_len -= alignment_bytes;
-		}
-		eainfo->NextEntryOffset = cpu_to_le32(next_offset);
+		ptr += entry_len;
+		rsp_data_cnt += entry_len;
+		buf_free_len -= entry_len;
 		prev_eainfo = eainfo;
-		eainfo = (struct smb2_ea_info *)ptr;
-		rsp_data_cnt += next_offset;
+		prev_entry_len = entry_len;
+		alignment_bytes = ALIGN(entry_len, 4) - entry_len;
 
-		if (req->InputBufferLength) {
-			ksmbd_debug(SMB, "single entry requested\n");
+		if (le32_to_cpu(req->Flags) & SL_RETURN_SINGLE_ENTRY)
 			break;
-		}
 	}
 
-	/* no more ea entries */
-	prev_eainfo->NextEntryOffset = 0;
 done:
-	rc = 0;
-	if (rsp_data_cnt == 0)
+	if (overflow) {
+		if (rsp_data_cnt == 0) {
+			rsp->hdr.Status = STATUS_BUFFER_TOO_SMALL;
+			rc = -ENOSPC;
+			goto out;
+		}
+		rsp->hdr.Status = STATUS_BUFFER_OVERFLOW;
+	} else if (rsp_data_cnt == 0) {
 		rsp->hdr.Status = STATUS_NO_EAS_ON_FILE;
+	}
+	rc = 0;
 	rsp->OutputBufferLength = cpu_to_le32(rsp_data_cnt);
 out:
 	kvfree(xattr_list);
@@ -7729,7 +7772,9 @@ static int get_file_all_info(struct ksmbd_work *work,
 	unsigned int delete_pending;
 	struct kstat stat;
 	int conv_len;
+	unsigned int copy_len;
 	char *filename;
+	__le16 *utf16_name;
 	u64 time;
 	int ret, buf_free_len, filename_len;
 
@@ -7743,17 +7788,25 @@ static int get_file_all_info(struct ksmbd_work *work,
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
 
-	filename_len = strlen(filename);
+	filename_len = min_t(int, strlen(filename), PATH_MAX);
 	buf_free_len = smb2_resp_buf_len(work,
 			offsetof(struct smb2_query_info_rsp, Buffer) +
 			offsetof(struct smb2_file_all_info, FileName));
-	if (buf_free_len < (filename_len + 1) * 2) {
+	if (buf_free_len < 0) {
 		kfree(filename);
 		return -EINVAL;
 	}
 
+	utf16_name = kvmalloc_array(filename_len + 1, sizeof(__le16),
+				    KSMBD_DEFAULT_GFP);
+	if (!utf16_name) {
+		kfree(filename);
+		return -ENOMEM;
+	}
+
 	ret = get_file_allocation_stat(fp, &stat);
 	if (ret) {
+		kvfree(utf16_name);
 		kfree(filename);
 		return ret;
 	}
@@ -7793,13 +7846,18 @@ static int get_file_all_info(struct ksmbd_work *work,
 		file_info->CurrentByteOffset = cpu_to_le64(fp->stream.pos);
 	file_info->Mode = fp->coption;
 	file_info->AlignmentRequirement = 0;
-	conv_len = smbConvertToUTF16((__le16 *)file_info->FileName, filename,
-				     min(filename_len, PATH_MAX),
+	conv_len = smbConvertToUTF16(utf16_name, filename, filename_len,
 				     conn->local_nls, 0);
 	conv_len *= 2;
+	copy_len = min_t(unsigned int, conv_len, round_down(buf_free_len, 2));
+	memcpy(file_info->FileName, utf16_name, copy_len);
 	file_info->FileNameLength = cpu_to_le32(conv_len);
+	if (copy_len < conv_len)
+		rsp->hdr.Status = STATUS_BUFFER_OVERFLOW;
 	rsp->OutputBufferLength =
-		cpu_to_le32(sizeof(struct smb2_file_all_info) + conv_len - 1);
+		cpu_to_le32(offsetof(struct smb2_file_all_info, FileName) +
+			    copy_len);
+	kvfree(utf16_name);
 	kfree(filename);
 	return 0;
 }
@@ -7864,7 +7922,9 @@ static int get_file_normalized_name_info(struct ksmbd_work *work,
 {
 	struct smb2_file_name_info *file_info;
 	char *filename, *normalized, *stream_name;
+	__le16 *utf16_name;
 	int buf_free_len, conv_len, filename_len;
+	unsigned int copy_len;
 
 	if (work->conn->dialect < SMB311_PROT_ID) {
 		rsp->hdr.Status = STATUS_NOT_SUPPORTED;
@@ -7888,22 +7948,33 @@ static int get_file_normalized_name_info(struct ksmbd_work *work,
 		return -ENOMEM;
 
 	filename_len = strlen(normalized);
-	buf_free_len = smb2_resp_buf_len(work, sizeof(*rsp) +
+	buf_free_len = smb2_resp_buf_len(work,
+					 offsetof(struct smb2_query_info_rsp, Buffer) +
 					 sizeof(*file_info));
-	if (buf_free_len < 0 ||
-	    (size_t)buf_free_len < (filename_len + 1) * sizeof(__le16)) {
+	if (buf_free_len < 0) {
 		kfree(normalized);
 		return -EINVAL;
 	}
 
+	utf16_name = kvmalloc_array(filename_len + 1, sizeof(__le16),
+				    KSMBD_DEFAULT_GFP);
+	if (!utf16_name) {
+		kfree(normalized);
+		return -ENOMEM;
+	}
+
 	file_info = (struct smb2_file_name_info *)rsp->Buffer;
-	conv_len = smbConvertToUTF16((__le16 *)file_info->FileName,
-				     normalized, filename_len,
+	conv_len = smbConvertToUTF16(utf16_name, normalized, filename_len,
 				     work->conn->local_nls, 0);
 	kfree(normalized);
 	conv_len *= 2;
+	copy_len = min_t(unsigned int, conv_len, round_down(buf_free_len, 2));
+	memcpy(file_info->FileName, utf16_name, copy_len);
+	kvfree(utf16_name);
 	file_info->FileNameLength = cpu_to_le32(conv_len);
-	rsp->OutputBufferLength = cpu_to_le32(sizeof(*file_info) + conv_len);
+	if (copy_len < conv_len)
+		rsp->hdr.Status = STATUS_BUFFER_OVERFLOW;
+	rsp->OutputBufferLength = cpu_to_le32(sizeof(*file_info) + copy_len);
 	return 0;
 }
 
