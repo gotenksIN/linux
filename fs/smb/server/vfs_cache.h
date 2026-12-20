@@ -53,6 +53,8 @@ struct ksmbd_lock {
 };
 
 int ksmbd_file_lock_check(struct ksmbd_lock *lock);
+int ksmbd_file_lock_check_range(struct file *filp, u64 start, u64 end,
+				unsigned char type);
 void ksmbd_file_lock_add(struct ksmbd_file *fp, struct list_head *locks);
 bool ksmbd_file_lock_conflict(struct ksmbd_lock *lock);
 int ksmbd_file_lock_reserve(struct ksmbd_file *fp, struct ksmbd_lock *lock);

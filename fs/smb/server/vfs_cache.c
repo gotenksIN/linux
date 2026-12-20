@@ -797,6 +797,42 @@ int ksmbd_file_lock_unlock(struct ksmbd_lock *lock)
 	return 0;
 }
 
+int ksmbd_file_lock_check_range(struct file *filp, u64 start, u64 end,
+				unsigned char type)
+{
+	struct inode *inode = file_inode(filp);
+	struct ksmbd_lock *cmp;
+	int error = 0;
+
+	spin_lock(&file_locks_lock);
+	hash_for_each_possible(file_locks, cmp, hlist, (unsigned long)inode) {
+		if (file_inode(cmp->fl->c.flc_file) != inode || cmp->pending)
+			continue;
+
+		if (cmp->zero_len) {
+			if (!(cmp->start > start && cmp->start <= end))
+				continue;
+		} else {
+			if (cmp->start > end || start > cmp->end)
+				continue;
+		}
+
+		if (cmp->flags & SMB2_LOCKFLAG_SHARED) {
+			if (type == WRITE) {
+				error = 1;
+				break;
+			}
+		} else if (cmp->flags & SMB2_LOCKFLAG_EXCLUSIVE) {
+			if (cmp->fl->c.flc_file != filp) {
+				error = 1;
+				break;
+			}
+		}
+	}
+	spin_unlock(&file_locks_lock);
+	return error;
+}
+
 /**
  * ksmbd_file_lock_check() - check conflicts or remove an exact unlock match
  * @lock: unregistered lock from the current request

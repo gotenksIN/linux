@@ -10251,12 +10251,12 @@ int smb2_read(struct ksmbd_work *work)
 	}
 
 	offset = le64_to_cpu(req->Offset);
-	if (offset < 0) {
+	length = le32_to_cpu(req->Length);
+	mincount = le32_to_cpu(req->MinimumCount);
+	if (offset < 0 || (length && (u64)offset + length > SMB2_MAX_FILE_SIZE)) {
 		err = -EINVAL;
 		goto out;
 	}
-	length = le32_to_cpu(req->Length);
-	mincount = le32_to_cpu(req->MinimumCount);
 
 	if (length > max_read_size) {
 		ksmbd_debug(SMB, "limiting read size to max size(%u)\n",

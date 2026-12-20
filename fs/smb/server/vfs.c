@@ -306,6 +306,12 @@ static int check_lock_range(struct file *filp, loff_t start, loff_t end,
 	struct file_lock_context *ctx = locks_inode_context(file_inode(filp));
 	int error = 0;
 
+	if (start < 0 || end < start)
+		return 0;
+
+	if (ksmbd_file_lock_check_range(filp, start, end, type))
+		return 1;
+
 	if (!ctx || list_empty_careful(&ctx->flc_posix))
 		return 0;
 
@@ -556,7 +562,7 @@ int ksmbd_vfs_write(struct ksmbd_work *work, struct ksmbd_file *fp,
 		goto out;
 	}
 
-	if (!fp->is_posix_ctxt) {
+	if (!fp->is_posix_ctxt && count > 0) {
 		err = check_lock_range(filp, *pos, *pos + count - 1, WRITE);
 		if (err) {
 			pr_err("unable to write due to lock\n");
@@ -1034,9 +1040,9 @@ int ksmbd_vfs_zero_data(struct ksmbd_work *work, struct ksmbd_file *fp,
 	if (!work->tcon->posix_extensions) {
 		loff_t size = i_size_read(file_inode(fp->filp));
 
-		if (off < size) {
+		if (len > 0 && off < size) {
 			err = check_lock_range(fp->filp, off,
-					       min(off + len, size) - 1,
+					       off + min(len, size - off) - 1,
 					       WRITE);
 			if (err)
 				return -EAGAIN;
@@ -1168,9 +1174,9 @@ int ksmbd_vfs_trim_data(struct ksmbd_work *work, struct ksmbd_file *fp,
 	if (!work->tcon->posix_extensions) {
 		loff_t size = i_size_read(file_inode(fp->filp));
 
-		if (off < size) {
+		if (len > 0 && off < size) {
 			err = check_lock_range(fp->filp, off,
-					       min(off + len, size) - 1,
+					       off + min(len, size - off) - 1,
 					       WRITE);
 			if (err)
 				return -EAGAIN;
@@ -2138,6 +2144,9 @@ int ksmbd_vfs_copy_file_ranges(struct ksmbd_work *work,
 			if (!ksmbd_vfs_copy_range_valid(src_off, len) ||
 			    !ksmbd_vfs_copy_range_valid(dst_off, len))
 				return -E2BIG;
+
+			if (!len)
+				continue;
 
 			if (check_lock_range(src_fp->filp, src_off,
 					     src_off + len - 1, READ))
