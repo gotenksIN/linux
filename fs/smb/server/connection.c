@@ -730,9 +730,13 @@ int ksmbd_conn_handler_loop(void *p)
 		conn->request_buf = NULL;
 
 recheck:
+		if (!ksmbd_conn_alive(conn))
+			break;
+
 		if (atomic_read(&conn->req_running) + 1 > max_req) {
 			wait_event_interruptible(conn->req_running_q,
-				atomic_read(&conn->req_running) < max_req);
+				atomic_read(&conn->req_running) < max_req ||
+				!ksmbd_conn_alive(conn));
 			goto recheck;
 		}
 
