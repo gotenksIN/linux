@@ -27,13 +27,14 @@
  * Return:	string length after conversion
  */
 static int
-cifs_mapchar(char *target, const __u16 *from, const struct nls_table *cp,
-	     bool mapchar)
+cifs_mapchar(char *target, const __u16 *from, int fromwords,
+	     const struct nls_table *cp, bool mapchar, int *consumed)
 {
 	int len = 1;
 	__u16 src_char;
 
-	src_char = *from;
+	*consumed = 1;
+	src_char = from[0];
 
 	if (!mapchar)
 		goto cp_convert;
@@ -70,20 +71,26 @@ out:
 	return len;
 
 cp_convert:
+	if (src_char >= 0xD800 && src_char <= 0xDBFF) {
+		if (fromwords >= 2 && from[1] >= 0xDC00 && from[1] <= 0xDFFF &&
+		    !strcmp(cp->charset, "utf8")) {
+			len = utf16s_to_utf8s(from, 2, UTF16_HOST_ENDIAN,
+					      target, NLS_MAX_CHARSET_SIZE);
+			if (len > 0) {
+				*consumed = 2;
+				return len;
+			}
+		}
+		goto unknown;
+	}
+	if (src_char >= 0xDC00 && src_char <= 0xDFFF)
+		goto unknown;
+
 	len = cp->uni2char(src_char, target, NLS_MAX_CHARSET_SIZE);
 	if (len <= 0)
-		goto surrogate_pair;
+		goto unknown;
 
 	goto out;
-
-surrogate_pair:
-	/* convert SURROGATE_PAIR and IVS */
-	if (strcmp(cp->charset, "utf8"))
-		goto unknown;
-	len = utf16s_to_utf8s(from, 3, UTF16_LITTLE_ENDIAN, target, 6);
-	if (len <= 0)
-		goto unknown;
-	return len;
 
 unknown:
 	*target = '?';
@@ -106,24 +113,21 @@ unknown:
 static int smb_utf16_bytes(const __le16 *from, int maxbytes,
 			   const struct nls_table *codepage)
 {
-	int i, j;
+	int i, consumed;
 	int charlen, outlen = 0;
 	int maxwords = maxbytes / 2;
 	char tmp[NLS_MAX_CHARSET_SIZE];
-	__u16 ftmp[3];
+	__u16 ftmp[2];
 
-	for (i = 0; i < maxwords; i++) {
+	for (i = 0; i < maxwords; i += consumed) {
 		ftmp[0] = get_unaligned_le16(&from[i]);
 		if (ftmp[0] == 0)
 			break;
-		for (j = 1; j <= 2; j++) {
-			if (i + j < maxwords)
-				ftmp[j] = get_unaligned_le16(&from[i + j]);
-			else
-				ftmp[j] = 0;
-		}
+		ftmp[1] = (i + 1 < maxwords) ?
+			  get_unaligned_le16(&from[i + 1]) : 0;
 
-		charlen = cifs_mapchar(tmp, ftmp, codepage, 0);
+		charlen = cifs_mapchar(tmp, ftmp, maxwords - i, codepage, 0,
+				       &consumed);
 		if (charlen > 0)
 			outlen += charlen;
 		else
@@ -150,22 +154,17 @@ static int smb_utf16_bytes(const __le16 *from, int maxbytes,
  * buffer. Returns the length of the destination string in bytes (including
  * null terminator).
  *
- * Note that some windows versions actually send multiword UTF-16 characters
- * instead of straight UTF16-2. The linux nls routines however aren't able to
- * deal with those characters properly. In the event that we get some of
- * those characters, they won't be translated properly.
- *
  * Return:	string length after conversion
  */
 static int smb_from_utf16(char *to, const __le16 *from, int tolen, int fromlen,
 			  const struct nls_table *codepage, bool mapchar)
 {
-	int i, j, charlen, safelen;
+	int i, consumed, charlen, safelen;
 	int outlen = 0;
 	int nullsize = nls_nullsize(codepage);
 	int fromwords = fromlen / 2;
 	char tmp[NLS_MAX_CHARSET_SIZE];
-	__u16 ftmp[3];	/* ftmp[3] = 3array x 2bytes = 6bytes UTF-16 */
+	__u16 ftmp[2];
 
 	/*
 	 * because the chars can be of varying widths, we need to take care
@@ -175,43 +174,28 @@ static int smb_from_utf16(char *to, const __le16 *from, int tolen, int fromlen,
 	 */
 	safelen = tolen - (NLS_MAX_CHARSET_SIZE + nullsize);
 
-	for (i = 0; i < fromwords; i++) {
+	for (i = 0; i < fromwords; i += consumed) {
 		ftmp[0] = get_unaligned_le16(&from[i]);
 		if (ftmp[0] == 0)
 			break;
-		for (j = 1; j <= 2; j++) {
-			if (i + j < fromwords)
-				ftmp[j] = get_unaligned_le16(&from[i + j]);
-			else
-				ftmp[j] = 0;
-		}
+		ftmp[1] = (i + 1 < fromwords) ?
+			  get_unaligned_le16(&from[i + 1]) : 0;
 
 		/*
 		 * check to see if converting this character might make the
 		 * conversion bleed into the null terminator
 		 */
 		if (outlen >= safelen) {
-			charlen = cifs_mapchar(tmp, ftmp, codepage, mapchar);
+			charlen = cifs_mapchar(tmp, ftmp, fromwords - i,
+					       codepage, mapchar, &consumed);
 			if ((outlen + charlen) > (tolen - nullsize))
 				break;
 		}
 
 		/* put converted char into 'to' buffer */
-		charlen = cifs_mapchar(&to[outlen], ftmp, codepage, mapchar);
+		charlen = cifs_mapchar(&to[outlen], ftmp, fromwords - i,
+				       codepage, mapchar, &consumed);
 		outlen += charlen;
-
-		/*
-		 * charlen (=bytes of UTF-8 for 1 character)
-		 * 4bytes UTF-8(surrogate pair) is charlen=4
-		 * (4bytes UTF-16 code)
-		 * 7-8bytes UTF-8(IVS) is charlen=3+4 or 4+4
-		 * (2 UTF-8 pairs divided to 2 UTF-16 pairs)
-		 */
-		if (charlen == 4)
-			i++;
-		else if (charlen >= 5)
-			/* 5-6bytes UTF-8 */
-			i += 2;
 	}
 
 	/* properly null-terminate string */
@@ -223,19 +207,23 @@ static int smb_from_utf16(char *to, const __le16 *from, int tolen, int fromlen,
 
 /*
  * smb_strtoUTF16() - Convert character string to unicode string
- * @to:		destination buffer
+ * @to:		destination buffer (must hold at least len + 1 __le16 units)
  * @from:	source buffer
- * @len:	destination buffer size (in bytes)
+ * @len:	source buffer length (in bytes)
  * @codepage:	codepage to which characters should be converted
  *
- * Return:	string length after conversion
+ * Return:	string length in UTF-16 code units after conversion
  */
 int smb_strtoUTF16(__le16 *to, const char *from, int len,
 		   const struct nls_table *codepage)
 {
 	int charlen;
 	int i;
+	int max_out = len;
 	wchar_t wchar_to; /* needed to quiet sparse */
+
+	if (len < 0)
+		return 0;
 
 	/* special case for utf8 to handle no plane0 chars */
 	if (!strcmp(codepage->charset, "utf8")) {
@@ -245,7 +233,7 @@ int smb_strtoUTF16(__le16 *to, const char *from, int len,
 		 * in destination len is length in wchar_t units (16bits)
 		 */
 		i  = utf8s_to_utf16s(from, len, UTF16_LITTLE_ENDIAN,
-				     (wchar_t *)to, len);
+				     (wchar_t *)to, max_out);
 
 		/* if success terminate and exit */
 		if (i >= 0)
@@ -269,6 +257,8 @@ int smb_strtoUTF16(__le16 *to, const char *from, int len,
 	}
 
 success:
+	if (i > max_out)
+		i = max_out;
 	put_unaligned_le16(0, &to[i]);
 	return i;
 }
@@ -398,7 +388,8 @@ int smbConvertToUTF16(__le16 *target, const char *source, int srclen,
 			if (strcmp(cp->charset, "utf8"))
 				goto unknown;
 			if (*(source + i) & 0x80) {
-				charlen = utf8_to_utf32(source + i, 6, &u);
+				charlen = utf8_to_utf32(source + i,
+							srclen - i, &u);
 				if (charlen < 0)
 					goto unknown;
 			} else
